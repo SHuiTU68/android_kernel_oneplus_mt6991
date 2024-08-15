@@ -245,7 +245,7 @@ static ssize_t features_show(struct f2fs_attr *a,
 				len ? ", " : "", "compression");
 #ifdef CONFIG_F2FS_FS_DEDUP
 	if (f2fs_sb_has_dedup(sbi))
-		len += snprintf(buf + len, PAGE_SIZE - len, "%s%s",
+		len += sysfs_emit_at(buf, len, "%s%s",
 				len ? ", " : "", "dedup");
 #endif
 	len += sysfs_emit_at(buf, len, "%s%s",
