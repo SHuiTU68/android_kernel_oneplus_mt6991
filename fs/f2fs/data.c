@@ -2625,7 +2625,6 @@ static int f2fs_mpage_readpages(struct inode *inode,
 #endif
 	unsigned nr_pages = rac ? readahead_count(rac) : 1;
 	unsigned max_nr_pages = nr_pages;
-	pgoff_t index;
 	int ret = 0;
 #ifdef CONFIG_F2FS_FS_DEDUP
 	struct inode *inner = NULL, *outer = NULL, *prev = NULL;
@@ -2645,8 +2644,6 @@ static int f2fs_mpage_readpages(struct inode *inode,
 			folio = readahead_folio(rac);
 			prefetchw(&folio->flags);
 		}
-
-		index = folio_index(folio);
 
 #ifdef CONFIG_F2FS_FS_COMPRESSION
 		index = folio_index(folio);
