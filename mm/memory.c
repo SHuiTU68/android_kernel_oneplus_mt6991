@@ -4791,6 +4791,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 #endif
 	folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
 	folio_add_lru_vma(folio, vma);
+	if (nr_pages > 1)
+		deferred_split_folio(folio, false);
 setpte:
 	if (uffd_wp)
 		entry = pte_mkuffd_wp(entry);
