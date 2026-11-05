@@ -50,6 +50,8 @@
 #include <linux/random.h>
 #include <linux/sched/sysctl.h>
 #include <linux/memory-tiers.h>
+#include <linux/pagewalk.h>
+#include <linux/memcomp.h>
 
 #include <asm/tlbflush.h>
 
@@ -765,13 +767,20 @@ int migrate_folio_extra(struct address_space *mapping, struct folio *dst,
 		struct folio *src, enum migrate_mode mode, int extra_count)
 {
 	int rc;
+	int memcomp_migrated;
 
 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
 
-	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+	memcomp_migrated = memcomp_migrate_folio(dst, src);
+	if (memcomp_migrated < 0)
+		return memcomp_migrated;
 
-	if (rc != MIGRATEPAGE_SUCCESS)
+	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+	if (rc != MIGRATEPAGE_SUCCESS) {
+		if (memcomp_migrated > 0)
+			memcomp_migrate_folio_rollback(dst, src);
 		return rc;
+	}
 
 	if (mode != MIGRATE_SYNC_NO_COPY)
 		folio_migrate_copy(dst, src);
