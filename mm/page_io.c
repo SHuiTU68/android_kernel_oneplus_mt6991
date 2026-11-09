@@ -520,6 +520,35 @@ static void swap_readpage_bdev_async(struct folio *folio,
 	submit_bio(bio);
 }
 
+#ifdef CONFIG_MEMCOMP
+/*
+ * The outer memcomp user-folio read owns PSI and delay accounting, so this
+ * transport read only moves the payload into the swap cache folio.
+ */
+void swap_read_folio_memcomp(struct folio *folio, struct swap_iocb **plug)
+{
+	struct swap_info_struct *sis = swp_swap_info(folio->swap);
+	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
+
+	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
+	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+	VM_BUG_ON_FOLIO(folio_test_uptodate(folio), folio);
+
+	if (zswap_load(folio)) {
+		folio_mark_uptodate(folio);
+		folio_unlock(folio);
+		return;
+	}
+
+	if (data_race(sis->flags & SWP_FS_OPS))
+		swap_readpage_fs(&folio->page, plug);
+	else if (synchronous)
+		swap_readpage_bdev_sync(folio, sis);
+	else
+		swap_readpage_bdev_async(folio, sis);
+}
+#endif
+
 void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
 {
 	struct folio *folio = page_folio(page);
