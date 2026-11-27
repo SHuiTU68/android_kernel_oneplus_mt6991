@@ -2023,7 +2023,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	struct swap_info_struct *si;
 	struct folio *folio = NULL;
 	swp_entry_t swap;
-	unsigned int nr_pages;
 	int error;
 
 	VM_BUG_ON(!*foliop || !xa_is_value(*foliop));
@@ -2055,7 +2054,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		}
 		__folio_set_locked(folio);
 		__folio_set_swapbacked(folio);
-		nr_pages = folio_nr_pages(folio);
 
 		error = token ?
 			memcomp_charge_folio(&mc_ref, folio, charge_mm,
