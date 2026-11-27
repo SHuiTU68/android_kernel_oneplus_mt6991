@@ -418,8 +418,9 @@ struct memcomp_lru {
 
 static struct memcomp_lru memcomp_lrus[MAX_NUMNODES];
 
-static struct shrinker *memcomp_shrinker;
-static struct shrinker *memcomp_meta_shrinker;
+static struct shrinker memcomp_shrinker;
+static struct shrinker memcomp_meta_shrinker;
+static bool memcomp_meta_shrinker_registered;
 
 #ifdef CONFIG_SWAP
 static struct delayed_work memcomp_writeback_drain_work;
@@ -5338,23 +5339,22 @@ static int memcomp_start(void)
 	INIT_DELAYED_WORK(&memcomp_writeback_drain_work,
 			  memcomp_writeback_drain_worker);
 #endif
-	memcomp_meta_shrinker = shrinker_alloc(0, "memcomp-meta");
-	if (!memcomp_meta_shrinker)
-		pr_warn("metadata shrinker allocation failed; pressure reclaim unavailable\n");
-	memcomp_shrinker = shrinker_alloc(SHRINKER_NONSLAB |
-					SHRINKER_NUMA_AWARE, "memcomp");
-	if (!memcomp_shrinker) {
-		ret = -ENOMEM;
+	memcomp_shrinker.count_objects = memcomp_shrinker_count;
+	memcomp_shrinker.scan_objects = memcomp_shrinker_scan;
+	memcomp_shrinker.seeks = DEFAULT_SEEKS;
+	memcomp_shrinker.flags = SHRINKER_NONSLAB | SHRINKER_NUMA_AWARE;
+	ret = register_shrinker(&memcomp_shrinker, "memcomp");
+	if (ret) {
+		pr_warn("memcomp shrinker registration failed: %d\n", ret);
 		goto err_pools;
 	}
-	memcomp_shrinker->count_objects = memcomp_shrinker_count;
-	memcomp_shrinker->scan_objects = memcomp_shrinker_scan;
-	shrinker_register(memcomp_shrinker);
-	if (memcomp_meta_shrinker) {
-		memcomp_meta_shrinker->count_objects = mc16_meta_shrinker_count;
-		memcomp_meta_shrinker->scan_objects = mc16_meta_shrinker_scan;
-		shrinker_register(memcomp_meta_shrinker);
-	}
+	memcomp_meta_shrinker.count_objects = mc16_meta_shrinker_count;
+	memcomp_meta_shrinker.scan_objects = mc16_meta_shrinker_scan;
+	memcomp_meta_shrinker.seeks = DEFAULT_SEEKS;
+	if (!register_shrinker(&memcomp_meta_shrinker, "memcomp-meta"))
+		memcomp_meta_shrinker_registered = true;
+	else
+		pr_warn("metadata shrinker allocation failed; pressure reclaim unavailable\n");
 	memcomp_async_init(&memcomp_async_pool, memcomp_compressor);
 	/* Make every initialized resource visible before enabling callers. */
 	smp_store_release(&memcomp_enabled, true);
@@ -5363,8 +5363,11 @@ static int memcomp_start(void)
 	return 0;
 
 err_pools:
-	shrinker_free(memcomp_meta_shrinker);
-	memcomp_meta_shrinker = NULL;
+	if (memcomp_meta_shrinker_registered) {
+		unregister_shrinker(&memcomp_meta_shrinker);
+		memcomp_meta_shrinker_registered = false;
+	}
+	unregister_shrinker(&memcomp_shrinker);
 	memcomp_destroy_pools();
 err_decomp:
 	memcomp_destroy_decomp_ctxs();
@@ -6106,7 +6109,7 @@ static ssize_t mc16_metadata_events_show(char *buf, ssize_t at)
 		"retained_empty_header_bytes %lu\n"
 		"aging_work_calls %llu\n"
 		"aging_detached_headers %llu\n",
-		!!memcomp_meta_shrinker, count_calls, scan_calls, detached,
+		!!memcomp_meta_shrinker_registered, count_calls, scan_calls, detached,
 		retained, retained * kmalloc_size_roundup(sizeof(struct mc16_cluster)),
 		aging_calls, aging_detached);
 }

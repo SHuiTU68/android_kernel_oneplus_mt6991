@@ -86,7 +86,9 @@ static int memcomp_unmap_ptes(struct page_vma_mapped_walk *pvmw,
 	old = get_and_clear_full_ptes(mm, address, pvmw->pte, nr, 0);
 	if (should_defer_flush(mm, flags)) {
 		for (i = 0; i < nr; i++)
-			set_tlb_ubc_flush_pending(mm, old, address + i * PAGE_SIZE);
+			set_tlb_ubc_flush_pending(mm, old,
+					address + i * PAGE_SIZE,
+					address + (i + 1) * PAGE_SIZE);
 	} else {
 		flush_tlb_range(vma, address, address + nr * PAGE_SIZE);
 	}

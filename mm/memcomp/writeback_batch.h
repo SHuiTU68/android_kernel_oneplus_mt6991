@@ -67,7 +67,7 @@ static void mc16_writeback_submit(struct folio *folio,
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	KUNIT_STATIC_STUB_REDIRECT(mc16_writeback_submit, folio, wbc);
 #endif
-	__swap_writepage(folio, wbc);
+	__swap_writepage(&folio->page, wbc);
 }
 
 static int mc16_writeback_backing_dup(swp_entry_t swap)

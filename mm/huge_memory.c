@@ -3353,7 +3353,7 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 }
 
 /* Racy check whether the huge page can be split */
-static bool can_split_folio(struct folio *folio, int *pextra_pins)
+bool can_split_folio(struct folio *folio, int *pextra_pins)
 {
 	int extra_pins;
 
@@ -3668,11 +3668,11 @@ void deferred_split_folio(struct folio *folio, bool partially_mapped)
 			set_shrinker_bit(memcg, folio_nid(folio),
 					 deferred_split_shrinker.id);
 #endif
-#ifdef CONFIG_MEMCOMP
 	}
 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
 }
 
+#ifdef CONFIG_MEMCOMP
 /*
  * Every page of @folio is mapped again, as when memcomp puts back the
  * PTEs that reclaim replaced with its tokens before a store failed.  Undo
@@ -3696,14 +3696,11 @@ void deferred_split_folio_remapped(struct folio *folio)
 	ds_queue = get_deferred_split_queue(folio);
 	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
 	if (folio_test_partially_mapped(folio) &&
-	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio)) {
-		folio_clear_partially_mapped(folio);
-		mod_mthp_stat(folio_order(folio),
-			      MTHP_STAT_NR_ANON_PARTIALLY_MAPPED, -1);
-#endif
-	}
+	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio))
+		__folio_clear_partially_mapped(folio);
 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
 }
+#endif /* CONFIG_MEMCOMP */
 
 static unsigned long deferred_split_count(struct shrinker *shrink,
 		struct shrink_control *sc)

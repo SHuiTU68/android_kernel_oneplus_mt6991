@@ -1887,7 +1887,7 @@ struct memcomp_deferred {
 	enum memcomp_reclaim_source source;
 	struct mem_cgroup *target_memcg;
 	/* Where shrink_folio_list() puts what it frees and what it keeps. */
-	struct folio_batch *free_folios;
+	struct list_head *free_folios;
 	struct list_head *ret_folios;
 	struct reclaim_stat *stat;
 	unsigned int nr_reclaimed;
@@ -1944,11 +1944,10 @@ static void memcomp_store_deferred(struct memcomp_deferred *d,
 	folio_unlock(folio);
 	d->nr_reclaimed += nr_pages;
 	folio_unqueue_deferred_split(folio);
-	if (folio_batch_add(d->free_folios, folio) == 0) {
-		mem_cgroup_uncharge_folios(d->free_folios);
-		try_to_unmap_flush();
-		free_unref_folios(d->free_folios);
-	}
+	if (unlikely(folio_test_large(folio)))
+		destroy_large_folio(folio);
+	else
+		list_add(&folio->lru, d->free_folios);
 	return;
 
 activate:
@@ -2340,7 +2339,7 @@ memcomp_try:
 				}
 				if (folio_test_large(folio)) {
 					/* cannot split folio, skip it */
-					if (!can_split_folio(folio, 1, NULL))
+					if (!can_split_folio(folio, NULL))
 						goto activate_locked;
 					/*
 					 * Split partially mapped folios right away.

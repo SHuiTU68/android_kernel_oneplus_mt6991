@@ -945,6 +945,7 @@ unsigned long shmem_partial_swap_usage(struct address_space *mapping,
 #else
 		if (xa_is_value(page))
 			swapped += 1 << xas_get_order(&xas);
+#endif
 		if (xas.xa_index == max)
 			break;
 		if (need_resched()) {
@@ -1684,6 +1685,7 @@ try_swap:
 #endif
 
 		goto redirty;
+	}
 
 	/*
 	 * Add inode to shmem_unuse()'s list of swapped-out inodes,
@@ -2041,12 +2043,12 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		/* Keep the source identity stable across allocation and charge. */
 		if (token && !memcomp_load_folio_pin(token, &mc_ref))
 			return -EEXIST;
-		error = shmem_inode_acct_blocks(inode, 1);
+		error = shmem_inode_acct_block(inode, 1);
 		if (error) {
 			error = -ENOSPC;
 			goto mc_put;
 		}
-		folio = shmem_alloc_folio(gfp, 0, info, index);
+		folio = shmem_alloc_folio(gfp, info, index);
 		if (!folio) {
 			error = -ENOMEM;
 			goto mc_unacct;
@@ -2056,9 +2058,9 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		nr_pages = folio_nr_pages(folio);
 
 		error = token ?
-			memcomp_charge_folio(&mc_ref, folio, fault_mm,
+			memcomp_charge_folio(&mc_ref, folio, charge_mm,
 					     gfp & GFP_RECLAIM_MASK) :
-			mem_cgroup_charge(folio, fault_mm, gfp & GFP_RECLAIM_MASK);
+			mem_cgroup_charge(folio, charge_mm, gfp & GFP_RECLAIM_MASK);
 		if (error)
 			goto mc_folio;
 		if (!shmem_confirm_swap(mapping, index, swap)) {
@@ -2078,11 +2080,12 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		if (token && fault_type) {
 			*fault_type |= VM_FAULT_MAJOR;
 			count_vm_event(PGMAJFAULT);
-			count_memcg_event_mm(fault_mm, PGMAJFAULT);
+			count_memcg_event_mm(charge_mm, PGMAJFAULT);
 		}
 
 		error = shmem_add_to_page_cache(folio, mapping, index,
-						swp_to_radix_entry(swap), gfp);
+						swp_to_radix_entry(swap), gfp,
+						charge_mm);
 		if (error)
 			goto mc_folio;
 
