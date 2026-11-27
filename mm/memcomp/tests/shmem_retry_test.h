@@ -190,7 +190,7 @@ static int mc16_sr_pageout(struct mc16_sr_test *f)
 	struct folio *folio = NULL;
 	int ret;
 
-	ret = shmem_get_folio(file_inode(f->file), 0, 0, &folio, SGP_CACHE);
+	ret = shmem_get_folio(file_inode(f->file), 0, &folio, SGP_CACHE);
 	if (ret)
 		return ret;
 	if (!folio || folio_test_large(folio)) {
@@ -236,7 +236,7 @@ static int mc16_sr_outer(struct mc16_sr_test *f)
 	void *src, *dst;
 	int ret;
 
-	ret = shmem_get_folio(file_inode(f->file), 0, 0, &f->result, SGP_CACHE);
+	ret = shmem_get_folio(file_inode(f->file), 0, &f->result, SGP_CACHE);
 	if (ret || !f->result)
 		return ret;
 	folio = f->result;

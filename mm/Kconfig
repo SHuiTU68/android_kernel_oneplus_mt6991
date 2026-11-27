@@ -235,10 +235,10 @@ config MEMCOMP_DEBUG_STATS
 
 config MEMCOMP_KUNIT_TEST
 	bool "KUnit tests for memcomp" if !KUNIT_ALL_TESTS
-	# The ported tests use 6.12 KUnit and MM helpers (kunit_vm_mmap(),
-	# the 5-argument shmem_get_folio() and mm/memcontrol-v1.h) that this
-	# 6.6 tree does not provide. Keep them unselectable until ported.
-	depends on MEMCOMP && KUNIT=y && BROKEN
+	# The tests were written against 6.12 helpers. The 6.6 port supplies
+	# kunit_vm_mmap() (lib/kunit/user_alloc.c), mm/memcontrol-v1.h and the
+	# older shmem_get_folio() signature.
+	depends on MEMCOMP && KUNIT=y
 	select MEMCOMP_DEBUG_STATS
 	default KUNIT_ALL_TESTS
 	help

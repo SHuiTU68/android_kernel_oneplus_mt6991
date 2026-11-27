@@ -832,7 +832,7 @@ static void memcomp_test_zero_hint_density65536(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, f->issued[1], 5376U);
 	KUNIT_ASSERT_EQ(test, f->nr, 60160U);
 	KUNIT_EXPECT_EQ(test, mc16_zh_allocated(f, MC16_META_CLUSTER), 129ULL);
-	KUNIT_ASSERT_NOT_NULL(test, memcomp_meta_shrinker);
+	KUNIT_ASSERT_TRUE(test, memcomp_meta_shrinker_registered);
 	zero = f->key[1]->current_cluster;
 	KUNIT_ASSERT_NOT_NULL(test, zero);
 	KUNIT_EXPECT_EQ(test, zero->next, (u16)256);

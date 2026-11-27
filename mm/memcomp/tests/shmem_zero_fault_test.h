@@ -17,7 +17,7 @@ static int mc16_sz_pageout(struct mc16_sr_test *f)
 	struct folio *folio = NULL;
 	int ret;
 
-	ret = shmem_get_folio(file_inode(f->file), 0, 0, &folio, SGP_CACHE);
+	ret = shmem_get_folio(file_inode(f->file), 0, &folio, SGP_CACHE);
 	if (ret)
 		return ret;
 	if (!folio || folio_test_large(folio)) {

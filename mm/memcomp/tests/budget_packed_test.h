@@ -117,6 +117,7 @@ static void mc16_bpp_expect_distinct(struct kunit *test, struct mc16_bpp *f)
 static void mc16_bpp_expect_tail(struct kunit *test, struct mc16_bpp *f)
 {
 	struct folio *folio;
+	struct page *page;
 	u8 *data, *zero;
 	unsigned int i, off = 0;
 	bool allocated = false;
@@ -129,10 +130,10 @@ static void mc16_bpp_expect_tail(struct kunit *test, struct mc16_bpp *f)
 	zero = kunit_kzalloc(test, PAGE_SIZE - off, GFP_KERNEL);
 	if (!zero)
 		return;
-	folio = __read_swap_cache_async(f->swap,
-					GFP_HIGHUSER_MOVABLE | __GFP_NOWARN,
-					get_task_policy(current), NO_INTERLEAVE_INDEX,
-					&allocated, false);
+	page = __read_swap_cache_async(f->swap,
+				       GFP_HIGHUSER_MOVABLE | __GFP_NOWARN,
+				       NULL, 0, &allocated);
+	folio = page ? page_folio(page) : NULL;
 	if (!folio) {
 		KUNIT_FAIL(test, "packed swap-cache lookup failed");
 		return;
