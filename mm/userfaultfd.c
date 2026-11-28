@@ -1187,7 +1187,7 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
 		 * cache, or during the tiny synchronization window between swap cache and
 		 * swap_map, but it will be gone very quickly, worst result is retry jitters.
 		 */
-		if (READ_ONCE(si->swap_map[swp_offset(entry)]) & SWAP_HAS_CACHE) {
+		if (si && (READ_ONCE(si->swap_map[swp_offset(entry)]) & SWAP_HAS_CACHE)) {
 			double_pt_unlock(dst_ptl, src_ptl);
 			return -EAGAIN;
 		}
@@ -1445,7 +1445,8 @@ retry:
 			if (!swp_offset(entry)) {
 				ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
 						    dst_pte, src_pte, orig_dst_pte,
-						    orig_src_pte, dst_ptl, src_ptl, NULL);
+						    orig_src_pte, dst_ptl, src_ptl, NULL, NULL,
+						    entry);
 				goto out;
 			}
 			if (!memcomp_token_checked ||
@@ -1489,7 +1490,8 @@ retry:
 			}
 			ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
 					    dst_pte, src_pte, orig_dst_pte,
-					    orig_src_pte, dst_ptl, src_ptl, NULL);
+					    orig_src_pte, dst_ptl, src_ptl, NULL, NULL,
+					    entry);
 			goto out;
 		}
 		if (non_swap_entry(entry)) {
@@ -1556,10 +1558,6 @@ retry:
 out:
 	if (memcomp_checked_ref.slot)
 		memcomp_entry_resident_put(&memcomp_checked_ref);
-	if (src_anon_vma) {
-		anon_vma_unlock_write(src_anon_vma);
-		put_anon_vma(src_anon_vma);
-	}
 	if (src_folio) {
 		folio_unlock(src_folio);
 		folio_put(src_folio);
