@@ -10954,10 +10954,14 @@ void sched_move_task(struct task_struct *tsk)
 	rq = task_rq_lock(tsk, &rf);
 	update_rq_clock(rq);
 
+#ifdef CONFIG_HMBIRD_SCHED
 	SCHED_CHANGE_BLOCK(rq, tsk,
 			   DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK) {
 		sched_change_group(tsk);
 	}
+#else
+	sched_change_group(tsk);
+#endif
 
 	/*
 	 * After changing group, the running task may have joined a throttled
