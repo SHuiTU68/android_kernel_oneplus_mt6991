@@ -135,6 +135,36 @@ userfaultfd moves, shmem and swapoff. Match its requested features and
 resources to the guest configuration. A skipped feature is not proof of
 runtime coverage on a kernel that enables that feature.
 
+Linux 6.6 port
+==============
+
+The memcomp code is unchanged; only API drift between 6.6 and 6.12 was
+adapted:
+
+* the shrinker is the 6.6 embedded ``struct shrinker`` and is registered
+  statically;
+* ``__read_swap_cache_async()`` keeps its 6.6 signature. The swap-in check
+  passes a NULL VMA, which 6.6's ``vma_alloc_folio()`` resolves to the task
+  policy, as the 6.12 ``mpol``/``ilx`` arguments did;
+* ``swap_cache_index()`` does not exist in 6.6 and ``swp_offset()`` is used
+  instead. This is equivalent because 6.6 has no multi-page swap cache
+  entries;
+* ``__swap_writepage()`` still takes a page; write batching keeps working
+  through ``wbc->swap_plug``;
+* ``set_tlb_ubc_flush_pending()`` keeps the extra 6.6 arguments.
+
+Two helpers are backported for the KUnit tests: ``kunit_vm_mmap()`` lives in
+``lib/kunit/user_alloc.c``, and ``mm/memcontrol-v1.h`` declares the memcg
+helpers the tests use. ``CONFIG_MEMCOMP_KUNIT_TEST`` therefore requires
+``CONFIG_KUNIT=y``.
+
+On this vendor tree the KUnit build also sets ``CONFIG_WERROR=n``: unrelated
+vendor code has warnings that the default ``CONFIG_WERROR=y`` turns into
+errors on x86_64 and UML.
+
+``arch/arm64/configs/gki_defconfig`` enables memcomp and turns zram off.
+That base did not set ``CONFIG_SWAP=y``, so the port adds it explicitly.
+
 Known limitations
 =================
 
