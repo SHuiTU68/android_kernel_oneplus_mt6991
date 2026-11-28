@@ -3,6 +3,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/memcomp.h>
 #include <linux/hugetlb.h>
 #include <linux/mman.h>
 #include <linux/mmzone.h>
@@ -172,6 +173,16 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	hugetlb_report_meminfo(m);
 
 	arch_report_meminfo(m);
+
+#ifdef CONFIG_MEMCOMP
+	/*
+	 * Oplus 的 init.oplus.nandswap.sh 在 post-fs-data 阶段检查
+	 * /proc/meminfo 的 Ezr 字段，找不到就会把 lru_gen/enabled 写 0。
+	 * memcomp 接班 zram 后该字段消失，补一个零值字段保住 MGLRU。
+	 */
+	if (IS_ENABLED(CONFIG_LRU_GEN) && memcomp_available())
+		seq_puts(m, "Ezr: 0 kB (fake for Oplus MGLRU boot check)\n");
+#endif
 
 	return 0;
 }
