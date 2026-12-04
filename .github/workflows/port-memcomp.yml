@@ -1,4 +1,4 @@
-name: Port memcomp / zstd onto vendor tree
+name: Port memcomp / zstd onto kernel branch (ferstar 6.1 series)
 on:
   workflow_dispatch:
     inputs:
@@ -9,11 +9,16 @@ on:
       target_branch:
         description: "输出分支"
         required: false
-        default: "memcomp-6.6-v1"
+        default: "memcomp-ferstar-6.6"
       patch_set:
         description: "要打的补丁（空格分隔的 ferstar patches 文件名）"
         required: false
-        default: "001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch 004-schedinfo-hotthread.patch 002-zstd.patch 003-memcomp.patch 005-memcomp-runtime-codec.patch 006-oplus-memcomp-mglru.patch"
+        default: "003-memcomp.patch 005-memcomp-runtime-codec.patch 006-oplus-memcomp-mglru.patch"
+      fix_config:
+        description: "改 defconfig（关 ZRAM/ZSWAP，开 MEMCOMP）"
+        type: boolean
+        required: false
+        default: true
       push_branch:
         description: "是否推送结果分支"
         type: boolean
@@ -24,71 +29,66 @@ permissions:
 jobs:
   port:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
-      - name: 准备
-        run: |
-          set -eux
-          echo "base=${{ inputs.base_ref }} target=${{ inputs.target_branch }}"
-
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           ref: ${{ inputs.base_ref }}
 
-      - name: 打补丁
+      - name: 下载补丁
         run: |
-          set -u
+          set +e
           git config user.name "dsh-porter"
           git config user.email "porter@localhost"
           BASEURL="https://raw.githubusercontent.com/ferstar/kernel_manifest/realme/sm8650_b/patches"
           mkdir -p /tmp/pt
           for f in ${{ inputs.patch_set }}; do
-            if curl -fsSL "$BASEURL/$f" -o "/tmp/pt/$f"; then
-              echo "downloaded $f ($(wc -c < "/tmp/pt/$f") bytes)"
-            else
-              echo "DOWNLOAD_FAIL $f"
-            fi
+            curl -fsSL "$BASEURL/$f" -o "/tmp/pt/$f" && echo "downloaded $f $(wc -c < "/tmp/pt/$f") bytes" || echo "DOWNLOAD_FAIL $f"
           done
-
-          FAILS=""
+          : > /tmp/pt/status.txt
           for f in ${{ inputs.patch_set }}; do
-            [ -s "/tmp/pt/$f" ] || { FAILS="$FAILS $f(missing)"; continue; }
-            git reset --hard -q HEAD
+            [ -s "/tmp/pt/$f" ] || { echo "MISSING $f" >> /tmp/pt/status.txt; continue; }
             echo "===== $f"
-            if git apply --3way --whitespace=nowarn "/tmp/pt/$f" 2>/tmp/pt/e1; then
-              echo "APPLIED $f"
+            if git apply --3way --whitespace=nowarn "/tmp/pt/$f" 2>/tmp/pt/e_$f; then
+              echo "APPLIED3WAY $f" >> /tmp/pt/status.txt
+            elif patch -p1 --forward --fuzz=3 --no-backup-if-mismatch -i "/tmp/pt/$f" >/tmp/pt/p_$f 2>&1; then
+              echo "APPLIED_FUZZ $f" >> /tmp/pt/status.txt
             else
-              sed -n '1,60p' /tmp/pt/e1
-              git reset --hard -q HEAD
-              if patch -p1 --forward --fuzz=3 --no-backup-if-mismatch -i "/tmp/pt/$f" >/tmp/pt/e2 2>&1; then
-                echo "APPLIED_FUZZ $f"
-                grep -E '^(Hunk|patching file)' /tmp/pt/e2 | grep -v 'succeed' | head -40 || true
-              else
-                echo "FAILED $f"
-                grep -E '^(Hunk|Reversed|patching file|\*\*\*)' /tmp/pt/e2 | head -60 || true
-                find . -name '*.rej' -size +0 | head -40
-                git reset --hard -q HEAD
-                FAILS="$FAILS $f"
-                continue
-              fi
+              git apply --reject --whitespace=nowarn "/tmp/pt/$f" >/tmp/pt/r_$f 2>&1
+              echo "REJECTED $f" >> /tmp/pt/status.txt
+              grep -E '^(error:|Applying|Hunk|Rejected)' /tmp/pt/r_$f | head -40
             fi
             git add -A
             git -c core.hooksPath=/dev/null commit -q -m "port: $f" || echo "NOTHING_COMMITTED $f"
+            git log --oneline -1
           done
+          echo "---- status ----"
+          cat /tmp/pt/status.txt
+          find . -name '*.rej' -size +0 | head -60
 
-          echo "FAILS=[$FAILS]"
-          echo "$FAILS" > /tmp/fails.txt
-          git log --oneline -8
+      - name: 调整 defconfig
+        if: inputs.fix_config
+        run: |
+          set +e
+          D=arch/arm64/configs/gki_defconfig
+          sed -i -E '/^CONFIG_ZRAM(=|_)/d; /^# CONFIG_ZRAM/d; /^CONFIG_ZSWAP/d; /^# CONFIG_ZSWAP/d; /^CONFIG_ZSMALLOC/d; /^# CONFIG_ZSMALLOC/d; /^CONFIG_MEMCOMP/d; /^# CONFIG_MEMCOMP/d' "$D"
+          printf '%s\n' 'CONFIG_SWAP=y' 'CONFIG_ZSMALLOC=y' '# CONFIG_ZRAM is not set' '# CONFIG_ZSWAP is not set' 'CONFIG_MEMCOMP=y' 'CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"' >> "$D"
+          tail -15 "$D"
+          git add -A
+          git -c core.hooksPath=/dev/null commit -q -m "config: enable MEMCOMP, disable ZRAM/ZSWAP" || echo "NOTHING_COMMITTED config"
 
-      - name: 汇总
+      - name: 汇总诊断
         if: always()
         run: |
-          set -u
-          echo "---- 结果 ----"
-          cat /tmp/fails.txt 2>/dev/null || true
-          find . -name '*.rej' -size +0 -exec sh -c 'echo "### $1"; sed -n "1,80p" "$1"' _ {} \; > /tmp/rejects.txt 2>/dev/null || true
-          wc -l /tmp/rejects.txt 2>/dev/null || true
+          set +e
+          mkdir -p /tmp/out
+          cp /tmp/pt/status.txt /tmp/out/status.txt 2>/dev/null
+          find . -name '*.rej' -size +0 > /tmp/out/rej-list.txt 2>/dev/null
+          find . -name '*.rej' -size +0 -exec sh -c 'echo "### $1"; sed -n "1,60p" "$1"' _ {} \; > /tmp/out/rejects.txt 2>/dev/null
+          cp /tmp/pt/e_* /tmp/pt/p_* /tmp/pt/r_* /tmp/out/ 2>/dev/null
+          wc -l /tmp/out/rejects.txt 2>/dev/null
+          git log --oneline -20 > /tmp/out/log.txt
           git status --short | head -40
 
       - name: 上传诊断
@@ -96,14 +96,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: port-report
-          path: |
-            /tmp/fails.txt
-            /tmp/rejects.txt
-            /tmp/pt/e1
-            /tmp/pt/e2
+          path: /tmp/out/
 
       - name: 推送
         if: always() && inputs.push_branch
         run: |
-          set -u
+          set +e
           git push --force origin "HEAD:refs/heads/${{ inputs.target_branch }}" && echo "pushed ${{ inputs.target_branch }}" || echo "PUSH_FAILED"
