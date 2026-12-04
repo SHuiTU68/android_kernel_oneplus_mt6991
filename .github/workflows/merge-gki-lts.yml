@@ -100,11 +100,15 @@ jobs:
             local count=0
             while IFS= read -r f; do
               [ -z "$f" ] && continue
+              # Default: keep the vendor side. The vendor tree carries OnePlus
+              # device/ABI extensions (hmbird scheduler, vendor hooks, f2fs and
+              # mm tweaks) that upstream code must not silently drop. Only pure
+              # upstream artefacts take the Google side.
               case "$f" in
-                vendor/*|techpack/*|drivers/gpu/arm/*|drivers/misc/mediatek/*|sound/soc/mediatek/*|drivers/iio/*|drivers/input/touchscreen/*|drivers/ufs/*|drivers/mmc/host/*|drivers/clk/mediatek/*|drivers/phy/mediatek/*|drivers/soc/mediatek/*|drivers/spmi/*|drivers/mailbox/*|drivers/rpmsg/*|drivers/remoteproc/*|drivers/dma/*|drivers/power/supply/*|drivers/usb/*|drivers/watchdog/*|drivers/thermal/*|drivers/devfreq/*|include/linux/soc/mediatek/*|drivers/gpu/drm/mediatek/*)
-                  side=ours ;;
-                *)
+                Makefile|Documentation/*|android/abi_*|tools/testing/*|arch/mips/*|drivers/gpu/drm/amd/*)
                   side=theirs ;;
+                *)
+                  side=ours ;;
               esac
               if [ "$side" = ours ]; then
                 if ! git checkout -q --ours -- "$f" 2>/dev/null; then
