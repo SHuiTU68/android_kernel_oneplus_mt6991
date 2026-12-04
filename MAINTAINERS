@@ -13768,6 +13768,28 @@ F:	mm/memblock.c
 F:	mm/mm_init.c
 F:	tools/testing/memblock/
 
+MEMCOMP IN-MEMORY COMPRESSION
+M:	nakixii <nakixii@gmail.com>
+L:	linux-mm@kvack.org
+S:	Experimental
+F:	Documentation/ABI/testing/sysfs-kernel-mm-memcomp
+F:	Documentation/admin-guide/mm/memcomp.rst
+F:	Documentation/mm/memcomp.rst
+F:	include/linux/memcomp.h
+F:	mm/memcomp.c
+F:	mm/memcomp/
+F:	tools/testing/selftests/mm/memcomp.c
+
+MEMORY ALLOCATION PROFILING
+M:	Suren Baghdasaryan <surenb@google.com>
+M:	Kent Overstreet <kent.overstreet@linux.dev>
+L:	linux-mm@kvack.org
+S:	Maintained
+F:	Documentation/mm/allocation-profiling.rst
+F:	include/linux/alloc_tag.h
+F:	include/linux/pgalloc_tag.h
+F:	lib/alloc_tag.c
+
 MEMORY CONTROLLER DRIVERS
 M:	Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
 L:	linux-kernel@vger.kernel.org
@@ -13808,6 +13830,8 @@ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm
 T:	quilt git://git.kernel.org/pub/scm/linux/kernel/git/akpm/25-new
 F:	include/linux/gfp.h
 F:	include/linux/gfp_types.h
+F:	include/linux/memfd.h
+F:	include/linux/memory.h
 F:	include/linux/memory_hotplug.h
 F:	include/linux/mm.h
 F:	include/linux/mmzone.h

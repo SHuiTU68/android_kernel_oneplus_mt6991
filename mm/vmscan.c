@@ -57,6 +57,10 @@
 #include <linux/khugepaged.h>
 #include <linux/rculist_nulls.h>
 #include <linux/random.h>
+#include <linux/mmu_notifier.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/memcomp.h>
+#endif
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -70,6 +74,12 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
+#ifdef CONFIG_MEMCOMP
+
+static inline int is_page_cache_freeable(struct folio *folio);
+static void handle_write_error(struct address_space *mapping,
+			       struct folio *folio, int error);
+#endif
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/vmscan.h>
@@ -185,6 +195,69 @@ struct scan_control {
 	struct reclaim_state reclaim_state;
 	ANDROID_VENDOR_DATA(1);
 };
+
+#ifdef CONFIG_MEMCOMP
+
+static bool memcomp_fresh_reservation(struct folio *folio)
+{
+	return memcomp_reserve_eligible(folio) &&
+	       !folio_memcomp_reserved(folio);
+}
+
+static bool
+memcomp_precheck_fresh_ctx(struct folio *folio, unsigned int nr_pages,
+			   enum memcomp_reclaim_source source)
+{
+	if (!memcomp_fresh_reservation(folio))
+		return true;
+
+	return memcomp_reclaim_ctx_precheck(nr_pages, source);
+}
+
+static void memcomp_count_unmap_fail(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_UNMAP_FAIL, nr_pages);
+}
+
+static void memcomp_count_finish_fail(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_FINISH_FAIL, nr_pages);
+}
+
+static void memcomp_count_incompressible_skip(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
+				nr_pages);
+}
+
+/*
+ * Reclaim stored the locked @folio but keeps it after all, normally because
+ * someone else holds a reference.  Whoever drops that reference last frees
+ * the folio with nothing to release its span, which would leave the entries
+ * owned by a folio that is gone, so drop its hold on them now.  Its PTEs
+ * already name the stored payloads; reclaimed again, it is stored afresh.
+ */
+static void memcomp_finish_fail(struct folio *folio,
+				unsigned int nr_pages)
+{
+	memcomp_count_finish_fail(nr_pages);
+	memcomp_invalidate_folio(folio);
+}
+
+static bool
+memcomp_swap_permitted(bool may_swap, unsigned long nr_swap,
+		       gfp_t gfp_mask)
+{
+	return may_swap && nr_swap && (gfp_mask & __GFP_IO);
+}
+
+/* A memcomp fallback must obey the same reclaim permission as swap. */
+static bool memcomp_can_swap(struct scan_control *sc)
+{
+	return memcomp_swap_permitted(sc->may_swap, total_swap_pages,
+					 sc->gfp_mask);
+}
+#endif
 
 #ifdef ARCH_HAS_PREFETCHW
 #define prefetchw_prev_lru_folio(_folio, _base, _field)			\
@@ -635,13 +708,11 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
 					  int nid,
 					  struct scan_control *sc)
 {
-	if (sc) {
-		bool skip = false;
-		trace_android_vh_can_reclaim_anon_pages(memcg, nid, sc->gfp_mask, &skip);
-		if (skip)
-			goto can_demote;
-	}
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available())
+		return true;
 
+#endif
 	if (memcg == NULL) {
 		/*
 		 * For non-memcg reclaim, is there
@@ -660,7 +731,6 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
 	 *
 	 * Can it be reclaimed from this node via demotion?
 	 */
-can_demote:
 	return can_demote(nid, sc);
 }
 
@@ -1355,7 +1425,7 @@ typedef enum {
  * Calls ->writepage().
  */
 static pageout_t pageout(struct folio *folio, struct address_space *mapping,
-			 struct swap_iocb **plug)
+			 struct swap_iocb **plug, struct list_head *folio_list)
 {
 	/*
 	 * If the folio is dirty, only perform writeback if that write
@@ -1478,7 +1548,13 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 	if (folio_test_swapcache(folio)) {
 		swp_entry_t swap = folio->swap;
 
+#ifdef CONFIG_MEMCOMP
+		if (reclaimed && !mapping_exiting(mapping) &&
+		    !swap_memcomp_transport_test(swp_swap_info(swap),
+					 swp_offset(swap)))
+#else
 		if (reclaimed && !mapping_exiting(mapping))
+#endif
 			shadow = workingset_eviction(folio, target_memcg);
 		__delete_from_swap_cache(folio, swap, shadow);
 		mem_cgroup_swapout(folio, swap);
@@ -1582,12 +1658,6 @@ enum folio_references {
 	FOLIOREF_ACTIVATE,
 };
 
-static inline bool is_exec_file_folio(struct folio *folio,
-		vm_flags_t vm_flags)
-{
-	return (vm_flags & VM_EXEC) && folio_is_file_lru(folio);
-}
-
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc)
 {
@@ -1628,14 +1698,6 @@ static enum folio_references folio_check_references(struct folio *folio,
 	if (referenced_ptes == -1)
 		return FOLIOREF_KEEP;
 
-#ifdef CONFIG_64BIT
-	if (lru_gen_enabled() &&
-	    test_and_clear_bit(PG_oem_reserved_5, folio_flags(folio, 0))) {
-		folio_set_workingset(folio);
-		return FOLIOREF_ACTIVATE;
-	}
-#endif
-
 	if (referenced_ptes) {
 		/*
 		 * All mapped folios start out with page table
@@ -1659,7 +1721,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 		/*
 		 * Activate file-backed executable folios after first usage.
 		 */
-		if (is_exec_file_folio(folio, vm_flags))
+		if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio))
 			return FOLIOREF_ACTIVATE;
 
 		return FOLIOREF_KEEP;
@@ -1793,9 +1855,229 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return !data_race(folio_swap_flags(folio) & SWP_FS_OPS);
 }
 
+#ifdef CONFIG_MEMCOMP
+/*
+ * Anonymous folios shrink_folio_list() has reserved and unmapped for
+ * memcomp, kept back to be compressed together on a compressor that
+ * works on its own; see memcomp_async_get().  The reclaimer flushes the
+ * TLB once for all of them and sleeps once while they compress, instead of
+ * having a CPU spin through each page.  These batches serve direct reclaim,
+ * kswapd or MADV_PAGEOUT in the task performing the reclaim.
+ *
+ * A full batch is handed to the compressor and left with it while the next
+ * is unmapped; the one before is stored then, once this one is also with the
+ * compressor.  So the CPU unmaps and stores while the compressor compresses,
+ * instead of each waiting for the other.
+ *
+ * The context lease each store needs is taken after the wait, so a batch
+ * does not hold the limited store contexts while it compresses.  Failure
+ * to acquire a lease fails the store; an unmapped folio cannot fall back
+ * to swap without first restoring its mappings.
+ */
+struct memcomp_deferred_batch {
+	struct list_head folios;
+	unsigned int nr_pages;
+	struct memcomp_async *async;
+};
+
+struct memcomp_deferred {
+	/* The batch being filled, and the one before, with the compressor. */
+	struct memcomp_deferred_batch fill;
+	struct memcomp_deferred_batch busy;
+	enum memcomp_reclaim_source source;
+	struct mem_cgroup *target_memcg;
+	/* Where shrink_folio_list() puts what it frees and what it keeps. */
+	struct list_head *free_folios;
+	struct list_head *ret_folios;
+	struct reclaim_stat *stat;
+	unsigned int nr_reclaimed;
+};
+
+/*
+ * Whether a folio about to be unmapped for its store can be kept back in @d,
+ * which takes a batch for it if it has none.  memcomp_defer() then keeps
+ * it back once it is unmapped.
+ */
+static bool memcomp_may_defer(struct memcomp_deferred *d,
+			      struct folio *folio)
+{
+	if (folio_nr_pages(folio) > MEMCOMP_ASYNC_PAGES)
+		return false;
+	if (!d->fill.async)
+		d->fill.async = memcomp_async_get();
+	return d->fill.async;
+}
+
+static void memcomp_store_deferred(struct memcomp_deferred *d,
+				   struct memcomp_async *async,
+				   struct folio *folio)
+{
+	unsigned int nr_pages = folio_nr_pages(folio);
+	struct memcomp_reclaim_ctx *ctx;
+
+	if (folio_mapped(folio)) {
+		memcomp_count_unmap_fail(nr_pages);
+		memcomp_rollback_folio(folio);
+		goto activate;
+	}
+	/*
+	 * The lease is not held through the wait; there are few of them.  A
+	 * folio of a batch too small to have been submitted is compressed here.
+	 */
+	ctx = memcomp_reclaim_ctx_get(nr_pages, d->source);
+	if (!ctx || !memcomp_store_after_unmap_async(folio, &ctx, async)) {
+		memcomp_rollback_folio(folio);
+		goto activate;
+	}
+	if (folio_test_dirty(folio))
+		folio_clear_dirty(folio);
+
+	/* As shrink_folio_list() goes on with a stored folio. */
+	if (folio_maybe_dma_pinned(folio)) {
+		memcomp_finish_fail(folio, nr_pages);
+		goto activate;
+	}
+	if (!memcomp_release_folio_reclaim(folio, d->target_memcg)) {
+		memcomp_finish_fail(folio, nr_pages);
+		goto keep;
+	}
+	folio_unlock(folio);
+	d->nr_reclaimed += nr_pages;
+	folio_unqueue_deferred_split(folio);
+	if (unlikely(folio_test_large(folio)))
+		destroy_large_folio(folio);
+	else
+		list_add(&folio->lru, d->free_folios);
+	return;
+
+activate:
+	if (!folio_test_mlocked(folio)) {
+		folio_set_active(folio);
+		d->stat->nr_activate[folio_is_file_lru(folio)] += nr_pages;
+		count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+	}
+keep:
+	folio_unlock(folio);
+	list_add(&folio->lru, d->ret_folios);
+}
+
+/*
+ * Compress small batches synchronously.  Deferring them adds submission and
+ * wakeup overhead without enough work to amortize those costs.
+ */
+#define MEMCOMP_DEFER_MIN_PAGES	8
+
+/*
+ * Store what @b has kept back, with what the compressor made of it if it was
+ * submitted, and give back its batch.
+ */
+static void memcomp_store_batch(struct memcomp_deferred *d,
+				struct memcomp_deferred_batch *b)
+{
+	struct folio *folio, *next;
+
+	memcomp_async_wait(b->async);
+	list_for_each_entry_safe(folio, next, &b->folios, lru) {
+		list_del(&folio->lru);
+		memcomp_store_deferred(d, b->async, folio);
+	}
+	memcomp_async_put(b->async);
+	b->async = NULL;
+	b->nr_pages = 0;
+}
+
+/*
+ * Hand what @d has kept back to the compressor, then store the batch before,
+ * which the compressor has had meanwhile; the new one is stored next time
+ * round.  Too few pages to be worth the compressor's while are stored
+ * straight away.
+ */
+static void memcomp_submit_deferred(struct memcomp_deferred *d)
+{
+	struct memcomp_deferred_batch *fill = &d->fill;
+	struct memcomp_deferred_batch *busy = &d->busy;
+	struct folio *folio;
+
+	if (list_empty(&fill->folios))
+		return;
+	/* No CPU may write through a stale entry once they are read. */
+	try_to_unmap_flush();
+	if (fill->nr_pages >= MEMCOMP_DEFER_MIN_PAGES)
+		list_for_each_entry(folio, &fill->folios, lru)
+			memcomp_async_submit(fill->async, folio);
+	memcomp_store_batch(d, busy);
+	if (fill->nr_pages < MEMCOMP_DEFER_MIN_PAGES) {
+		memcomp_store_batch(d, fill);
+		return;
+	}
+	list_splice_init(&fill->folios, &busy->folios);
+	busy->nr_pages = fill->nr_pages;
+	busy->async = fill->async;
+	fill->nr_pages = 0;
+	fill->async = NULL;
+}
+
+/* Compress and store all @d has kept back, and give back its batches. */
+static void memcomp_finish_deferred(struct memcomp_deferred *d)
+{
+	memcomp_submit_deferred(d);
+	memcomp_store_batch(d, &d->busy);
+	memcomp_async_put(d->fill.async);
+	d->fill.async = NULL;
+}
+
+/*
+ * Make room in @d for a folio of @nr_pages, submitting what it has if it is
+ * full.  A batch the compressor is done with is stored at once, so that its
+ * folios are not held locked longer than they have to be.  While one is with
+ * the compressor, the batch to fill next is taken now: if that would leave
+ * the pool none to spare, the one out is stored first and its batch taken
+ * back, rather than storing each folio by itself meanwhile.  Called before
+ * the folio's own context lease is taken: the stores take leases of their
+ * own.
+ */
+static void memcomp_defer_room(struct memcomp_deferred *d,
+			       unsigned int nr_pages)
+{
+	if (d->fill.nr_pages + nr_pages > MEMCOMP_ASYNC_PAGES)
+		memcomp_submit_deferred(d);
+	if (memcomp_async_complete(d->busy.async))
+		memcomp_store_batch(d, &d->busy);
+	if (d->fill.async || !d->busy.async ||
+	    nr_pages > MEMCOMP_ASYNC_PAGES)
+		return;
+	d->fill.async = memcomp_async_get_spare();
+	if (!d->fill.async) {
+		memcomp_store_batch(d, &d->busy);
+		d->fill.async = memcomp_async_get();
+	}
+}
+
+/*
+ * Keep back a reserved folio that is now unmapped, its TLB flush maybe still
+ * to come, for its store.  Returns false if it is to be stored now after all.
+ */
+static bool memcomp_defer(struct memcomp_deferred *d,
+			  struct folio *folio)
+{
+	unsigned int nr_pages = folio_nr_pages(folio);
+
+	if (d->fill.nr_pages + nr_pages > MEMCOMP_ASYNC_PAGES ||
+	    !memcomp_may_defer(d, folio))
+		return false;
+	list_add_tail(&folio->lru, &d->fill.folios);
+	d->fill.nr_pages += nr_pages;
+	return true;
+}
+
 /*
  * shrink_folio_list() returns the number of reclaimed pages
  */
+#else
+/*
+ * shrink_folio_list() returns the number of reclaimed pages
+ */
+#endif
 static unsigned int shrink_folio_list(struct list_head *folio_list,
 		struct pglist_data *pgdat, struct scan_control *sc,
 		struct reclaim_stat *stat, bool ignore_references)
@@ -1807,6 +2089,18 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
 	struct swap_iocb *plug = NULL;
+#ifdef CONFIG_MEMCOMP
+	struct memcomp_deferred mc_deferred = {
+		.fill.folios = LIST_HEAD_INIT(mc_deferred.fill.folios),
+		.busy.folios = LIST_HEAD_INIT(mc_deferred.busy.folios),
+		.source = current_is_kswapd() ? MEMCOMP_RECLAIM_KSWAPD :
+						MEMCOMP_RECLAIM_DIRECT,
+		.target_memcg = sc->target_mem_cgroup,
+		.free_folios = &free_folios,
+		.ret_folios = &ret_folios,
+		.stat = stat,
+	};
+#endif
 
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
@@ -1816,13 +2110,20 @@ retry:
 	while (!list_empty(folio_list)) {
 		struct address_space *mapping;
 		struct folio *folio;
+#ifdef CONFIG_MEMCOMP
+		struct memcomp_reclaim_ctx *memcomp_ctx = NULL;
+		enum memcomp_reclaim_source memcomp_source;
+#endif
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
 		unsigned int nr_pages;
 		bool activate = false;
 		bool keep = false;
 		bool should_split_to_list = false;
-		bool bypass = false;
+#ifdef CONFIG_MEMCOMP
+		bool memcomp_reserved = false;
+		bool memcomp_stored = false;
+#endif
 
 		cond_resched();
 
@@ -1995,9 +2296,109 @@ retry:
 		 * Lazyfree folio could be freed directly
 		 */
 		if (folio_test_anon(folio) && folio_test_swapbacked(folio)) {
+#ifdef CONFIG_MEMCOMP
+			/* New dirty contents must get another compression attempt. */
+			if (memcomp_available() && folio_test_swapcache(folio) &&
+			    !folio_test_writeback(folio) && memcomp_folio_dirty(folio))
+				folio_free_swap(folio);
+#endif
 			if (!folio_test_swapcache(folio)) {
+#ifdef CONFIG_MEMCOMP
+				bool memcomp_attempted = false;
+				bool swap_attempted = false;
+
+				if (memcomp_available()) {
+					memcomp_count_initial_compress();
+					goto memcomp_try;
+				}
+				if (!memcomp_can_swap(sc))
+#else
 				if (!(sc->gfp_mask & __GFP_IO))
+#endif
 					goto keep_locked;
+#ifdef CONFIG_MEMCOMP
+				goto swap_try;
+
+memcomp_try:
+				memcomp_attempted = true;
+				if (nr_pages > 1 && !folio_test_large(folio)) {
+					sc->nr_scanned -= nr_pages - 1;
+					nr_pages = 1;
+				}
+				if (folio_maybe_dma_pinned(folio))
+					goto keep_locked;
+				/*
+				 * It did not compress last time and has not
+				 * changed: swap it if there is swap, rather than
+				 * compress it again for nothing, and otherwise
+				 * leave it be.
+				 */
+				if (memcomp_folio_incompressible(folio)) {
+					memcomp_count_incompressible_skip(nr_pages);
+					goto memcomp_fallback_swap;
+				}
+				if (folio_test_large(folio)) {
+					/* cannot split folio, skip it */
+					if (!can_split_folio(folio, NULL))
+						goto activate_locked;
+					/*
+					 * Split partially mapped folios right away.
+					 * We can free the unmapped pages without IO.
+					 */
+					if (data_race(!list_empty(&folio->_deferred_list) &&
+						      folio_test_partially_mapped(folio)) &&
+					    split_folio_to_list(folio, folio_list))
+						goto activate_locked;
+					if (nr_pages > 1 && !folio_test_large(folio)) {
+						sc->nr_scanned -= nr_pages - 1;
+						nr_pages = 1;
+					}
+				}
+				memcomp_source = current_is_kswapd() ?
+					MEMCOMP_RECLAIM_KSWAPD :
+					MEMCOMP_RECLAIM_DIRECT;
+				if (!memcomp_precheck_fresh_ctx(folio, nr_pages,
+								memcomp_source))
+					goto memcomp_fallback_swap;
+				if (!memcomp_reserve(folio))
+					goto memcomp_fallback_swap;
+				memcomp_reserved = true;
+				memcomp_defer_room(&mc_deferred, nr_pages);
+				memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
+								      memcomp_source);
+				if (!memcomp_ctx) {
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto memcomp_fallback_swap;
+				}
+				goto anon_backing_ready;
+
+memcomp_fallback_swap:
+				/*
+				 * This is ordinary VM forward-progress fallback before
+				 * memcomp owns post-unmap tokens.  Policy writeback of
+				 * an owned payload is handled only by packed-swap reclaim.
+				 * No rollback leaves a span in folio->swap for
+				 * add_to_swap() to overwrite, only maybe a mark.
+				 */
+				if (WARN_ON_ONCE(folio_memcomp_reserved(folio)))
+					goto activate_locked;
+				if (!swap_attempted && memcomp_can_swap(sc)) {
+					memcomp_count_normal_swap_fallback();
+					goto swap_try;
+				}
+				goto activate_locked;
+
+swap_try:
+				swap_attempted = true;
+				if (!memcomp_can_swap(sc))
+					goto keep_locked;
+				if (get_nr_swap_pages() <= 0 &&
+				    memcomp_available() && !memcomp_attempted) {
+					memcomp_count_initial_compress();
+					goto memcomp_try;
+				}
+#endif
 				if (folio_maybe_dma_pinned(folio))
 					goto keep_locked;
 				/*
@@ -2014,6 +2415,13 @@ retry:
 					int __maybe_unused order = folio_order(folio);
 					bool bypass = false;
 
+#ifdef CONFIG_MEMCOMP
+					if (!memcomp_attempted &&
+					    memcomp_available()) {
+						memcomp_count_initial_compress();
+						goto memcomp_try;
+					}
+#endif
 					if (!folio_test_large(folio))
 						goto activate_locked_split;
 					trace_android_vh_split_large_folio_bypass(&bypass);
@@ -2032,6 +2440,10 @@ retry:
 					if (!add_to_swap(folio))
 						goto activate_locked_split;
 				}
+#ifdef CONFIG_MEMCOMP
+anon_backing_ready:
+				;
+#endif
 			}
 		} else if (folio_test_swapbacked(folio) &&
 			   folio_test_large(folio)) {
@@ -2058,7 +2470,6 @@ retry:
 			sc->nr_scanned -= (nr_pages - 1);
 			nr_pages = 1;
 		}
-
 		/*
 		 * The folio is mapped into the page tables of one or more
 		 * processes. Try to unmap it here.
@@ -2092,8 +2503,72 @@ retry:
 				if (!was_swapbacked &&
 				    folio_test_swapbacked(folio))
 					stat->nr_lazyfree_fail += nr_pages;
+#ifdef CONFIG_MEMCOMP
+				if (memcomp_reserved) {
+					memcomp_count_unmap_fail(nr_pages);
+					memcomp_reclaim_ctx_put(memcomp_ctx);
+					memcomp_ctx = NULL;
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+				}
+#endif
 				goto activate_locked;
 			}
+#ifdef CONFIG_MEMCOMP
+			/* Or flushed and stored with others, below. */
+			if (memcomp_reserved &&
+			    !memcomp_may_defer(&mc_deferred, folio)) {
+				try_to_unmap_flush();
+				if (folio_mapped(folio)) {
+					memcomp_count_unmap_fail(nr_pages);
+					memcomp_reclaim_ctx_put(memcomp_ctx);
+					memcomp_ctx = NULL;
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto activate_locked;
+				}
+				if (!memcomp_store_after_unmap(folio,
+							       &memcomp_ctx)) {
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto activate_locked;
+				}
+				memcomp_stored = true;
+				if (folio_test_dirty(folio))
+					folio_clear_dirty(folio);
+				memcomp_reserved = false;
+			}
+		}
+
+		if (memcomp_reserved && !memcomp_stored &&
+		    !folio_mapped(folio)) {
+			if (memcomp_defer(&mc_deferred, folio)) {
+				memcomp_reclaim_ctx_put(memcomp_ctx);
+				continue;
+			}
+			/* It may have been unmapped for keeping back. */
+			try_to_unmap_flush();
+			if (folio_mapped(folio)) {
+				memcomp_count_unmap_fail(nr_pages);
+				memcomp_reclaim_ctx_put(memcomp_ctx);
+				memcomp_ctx = NULL;
+				memcomp_rollback_folio(folio);
+				memcomp_reserved = false;
+				goto activate_locked;
+			}
+			if (!memcomp_store_after_unmap(folio,
+						       &memcomp_ctx)) {
+				memcomp_rollback_folio(folio);
+				memcomp_reserved = false;
+				goto activate_locked;
+			}
+			memcomp_stored = true;
+		}
+		if (memcomp_reserved) {
+			if (folio_test_dirty(folio))
+				folio_clear_dirty(folio);
+			memcomp_reserved = false;
+#endif
 		}
 
 		/*
@@ -2149,7 +2624,15 @@ retry:
 			 * starts and then write it out here.
 			 */
 			try_to_unmap_flush_dirty();
-			switch (pageout(folio, mapping, &plug)) {
+#ifdef CONFIG_MEMCOMP
+			{
+				pageout_t pout;
+
+				pout = pageout(folio, mapping, &plug, folio_list);
+				switch (pout) {
+#else
+			switch (pageout(folio, mapping, &plug, folio_list)) {
+#endif
 			case PAGE_KEEP:
 				goto keep_locked;
 			case PAGE_ACTIVATE:
@@ -2157,10 +2640,8 @@ retry:
 			case PAGE_SUCCESS:
 				stat->nr_pageout += nr_pages;
 
-				if (folio_test_writeback(folio)) {
-					trace_android_vh_handle_folio_writeback(folio, &bypass);
+				if (folio_test_writeback(folio))
 					goto keep;
-				}
 				if (folio_test_dirty(folio))
 					goto keep;
 
@@ -2177,6 +2658,9 @@ retry:
 				fallthrough;
 			case PAGE_CLEAN:
 				; /* try to free the folio below */
+#ifdef CONFIG_MEMCOMP
+				}
+#endif
 			}
 		}
 
@@ -2240,8 +2724,18 @@ retry:
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
+#ifdef CONFIG_MEMCOMP
+							 sc->target_mem_cgroup)) {
+			if (mapping ||
+			    !memcomp_release_folio_reclaim(folio,
+						   sc->target_mem_cgroup))
+#else
 							 sc->target_mem_cgroup))
+#endif
 			goto keep_locked;
+#ifdef CONFIG_MEMCOMP
+		}
+#endif
 
 		folio_unlock(folio);
 free_it:
@@ -2256,12 +2750,10 @@ free_it:
 		 * appear not as the counts should be low
 		 */
 		trace_android_vh_folio_trylock_clear(folio);
-		if (unlikely(folio_test_large(folio))) {
-			try_to_unmap_flush();
+		if (unlikely(folio_test_large(folio)))
 			destroy_large_folio(folio);
-		} else {
+		else
 			list_add(&folio->lru, &free_folios);
-		}
 		continue;
 
 activate_locked_split:
@@ -2274,32 +2766,50 @@ activate_locked_split:
 			nr_pages = 1;
 		}
 activate_locked:
+#ifdef CONFIG_MEMCOMP
+		memcomp_reclaim_ctx_put(memcomp_ctx);
+		memcomp_ctx = NULL;
+#endif
 		/* Not a candidate for swapping, so reclaim swap space. */
 		if (folio_test_swapcache(folio) &&
 		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
 			folio_free_swap(folio);
 		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
 		if (!folio_test_mlocked(folio)) {
-			bool skip = false;
-
-			trace_android_vh_folio_skip_activate(folio, &skip);
-			if (skip)
-				goto keep_locked;
 			int type = folio_is_file_lru(folio);
 			folio_set_active(folio);
 			stat->nr_activate[type] += nr_pages;
 			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
 		}
 keep_locked:
+#ifdef CONFIG_MEMCOMP
+		memcomp_reclaim_ctx_put(memcomp_ctx);
+		memcomp_ctx = NULL;
+		if (memcomp_stored) {
+			memcomp_finish_fail(folio, nr_pages);
+			memcomp_stored = false;
+		}
+#endif
 		folio_unlock(folio);
 keep:
-		trace_android_vh_adjust_nr_reclaimed(folio, &nr_reclaimed);
-		if (!bypass)
-			list_add(&folio->lru, &ret_folios);
+#ifdef CONFIG_MEMCOMP
+		/*
+		 * A folio stored above is neither dirty nor in need of
+		 * release, so it only leaves through keep_locked.
+		 */
+		VM_WARN_ON_ONCE_FOLIO(memcomp_stored, folio);
+#endif
+		list_add(&folio->lru, &ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
 	}
 	/* 'folio_list' is always empty here */
+#ifdef CONFIG_MEMCOMP
+
+	memcomp_finish_deferred(&mc_deferred);
+	nr_reclaimed += mc_deferred.nr_reclaimed;
+	mc_deferred.nr_reclaimed = 0;
+#endif
 
 	/* Migrate folios selected for demotion */
 	nr_reclaimed += demote_folio_list(&demote_folios, pgdat);
@@ -2573,7 +3083,6 @@ bool folio_isolate_lru(struct folio *folio)
 
 	return ret;
 }
-EXPORT_SYMBOL_GPL(folio_isolate_lru);
 
 /*
  * A direct reclaimer may isolate SWAP_CLUSTER_MAX pages from the LRU list and
@@ -2626,7 +3135,7 @@ static int too_many_isolated(struct pglist_data *pgdat, int file,
  * Returns the number of pages moved to the given lruvec.
  */
 static unsigned int move_folios_to_lru(struct lruvec *lruvec,
-		struct list_head *list, bool do_rotate)
+		struct list_head *list)
 {
 	int nr_pages, nr_moved = 0;
 	LIST_HEAD(folios_to_free);
@@ -2674,20 +3183,7 @@ static unsigned int move_folios_to_lru(struct lruvec *lruvec,
 		 * inhibits memcg migration).
 		 */
 		VM_BUG_ON_FOLIO(!folio_matches_lruvec(folio, lruvec), folio);
-
-		/*
-		 * Put clean, unreferenced and unpinned folios that may have
-		 * missed folio_rotate_reclaimable() at the tail to avoid
-		 * cold/hot inversion.
-		 */
-		if (do_rotate && !folio_test_active(folio) && !folio_mapped(folio) &&
-		    !folio_test_dirty(folio) && !folio_test_writeback(folio) &&
-		    !folio_test_referenced(folio) &&
-		    folio_ref_count(folio) == folio_expected_ref_count(folio))
-			lruvec_add_folio_tail(lruvec, folio);
-		else
-			lruvec_add_folio(lruvec, folio);
-
+		lruvec_add_folio(lruvec, folio);
 		nr_pages = folio_nr_pages(folio);
 		nr_moved += nr_pages;
 		if (folio_test_active(folio))
@@ -2766,7 +3262,7 @@ unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	trace_android_vh_handle_trylock_failed_folio(&folio_list);
 
 	spin_lock_irq(&lruvec->lru_lock);
-	move_folios_to_lru(lruvec, &folio_list, true);
+	move_folios_to_lru(lruvec, &folio_list);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
 	item = PGSTEAL_KSWAPD + reclaimer_offset();
@@ -2917,16 +3413,11 @@ static void shrink_active_list(unsigned long nr_to_scan,
 			 * IO, plus JVM can create lots of anon VM_EXEC folios,
 			 * so we ignore them here.
 			 */
-			if (is_exec_file_folio(folio, vm_flags)) {
-				bool bypass = false;
-
+			if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio)) {
 				trace_android_vh_folio_trylock_clear(folio);
 				nr_rotated += folio_nr_pages(folio);
-				trace_android_vh_folio_trylock_clear_bypass(folio, &bypass);
-				if (!bypass) {
-					list_add(&folio->lru, &l_active);
-					continue;
-				}
+				list_add(&folio->lru, &l_active);
+				continue;
 			}
 		}
 		trace_android_vh_folio_trylock_clear(folio);
@@ -2941,8 +3432,8 @@ skip_folio_referenced:
 	 */
 	spin_lock_irq(&lruvec->lru_lock);
 
-	nr_activate = move_folios_to_lru(lruvec, &l_active, false);
-	nr_deactivate = move_folios_to_lru(lruvec, &l_inactive, false);
+	nr_activate = move_folios_to_lru(lruvec, &l_active);
+	nr_deactivate = move_folios_to_lru(lruvec, &l_inactive);
 	/* Keep all free folios in l_active list */
 	list_splice(&l_inactive, &l_active);
 
@@ -3161,8 +3652,6 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 			sc->may_deactivate |= DEACTIVATE_FILE;
 		else
 			sc->may_deactivate &= ~DEACTIVATE_FILE;
-
-		trace_android_vh_customize_may_deactivate(target_lruvec, sc);
 	} else
 		sc->may_deactivate = DEACTIVATE_ANON | DEACTIVATE_FILE;
 
@@ -3246,8 +3735,14 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	enum lru_list lru;
 	bool balance_anon_file_reclaim = false;
 
+#ifdef CONFIG_MEMCOMP
+	/* If we have no swap/memcomp backing, do not scan anon folios. */
+	if ((!sc->may_swap && !memcomp_available()) ||
+	    !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
+#else
 	/* If we have no swap space, do not bother scanning anon folios. */
 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
+#endif
 		scan_balance = SCAN_FILE;
 		goto out;
 	}
@@ -3448,6 +3943,11 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 	if (total_swap_pages > 0)
 		return true;
 
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available())
+		return true;
+
+#endif
 	/* Also valuable if anon pages can be demoted: */
 	return can_demote(pgdat->node_id, sc);
 }
@@ -3521,11 +4021,21 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
+#ifdef CONFIG_MEMCOMP
+	if (!sc->may_swap && !memcomp_available())
+#else
 	if (!sc->may_swap)
+#endif
 		return 0;
 
+#ifdef CONFIG_MEMCOMP
+	if (!memcomp_available() &&
+	    !can_demote(pgdat->node_id, sc) &&
+	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
+#else
 	if (!can_demote(pgdat->node_id, sc) &&
 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
+#endif
 		return 0;
 
 	swappiness = sc_swappiness(sc, memcg);
@@ -3799,9 +4309,7 @@ static bool should_skip_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 	if (size < MIN_LRU_BATCH)
 		return true;
 
-	mmgrab(mm);
-
-	return false;
+	return !mmget_not_zero(mm);
 }
 
 static bool iterate_mm_list(struct lruvec *lruvec, struct lru_gen_mm_walk *walk,
@@ -3865,7 +4373,7 @@ done:
 		reset_bloom_filter(lruvec, walk->max_seq + 1);
 
 	if (*iter)
-		mmdrop(*iter);
+		mmput_async(*iter);
 
 	*iter = mm;
 
@@ -5393,7 +5901,6 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	int type;
 	int scanned;
 	int tier = -1;
-	int type_to_scan = ANON_AND_FILE;
 	DEFINE_MIN_SEQ(lruvec);
 
 	/*
@@ -5412,8 +5919,7 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	else
 		type = get_type_to_scan(lruvec, swappiness, &tier);
 
-	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
-	for (i = !swappiness; i < type_to_scan; i++) {
+	for (i = !swappiness; i < ANON_AND_FILE; i++) {
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
@@ -5503,7 +6009,7 @@ retry:
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	move_folios_to_lru(lruvec, &list, false);
+	move_folios_to_lru(lruvec, &list);
 
 	walk = current->reclaim_state->mm_walk;
 	if (walk && walk->batched)
@@ -5567,10 +6073,13 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 		}
 	}
 
+	/* try to scrape all its memory if this memcg was deleted */
+	if (!mem_cgroup_online(memcg)) {
+		*nr_to_scan = total;
+		return false;
+	}
+
 	*nr_to_scan = total >> sc->priority;
-	/* scrape out the remaining pages of a deleted memcg */
-	if (!*nr_to_scan && !mem_cgroup_online(memcg))
-		*nr_to_scan = min(total, SWAP_CLUSTER_MAX);
 
 	/*
 	 * The aging tries to be lazy to reduce the overhead, while the eviction
@@ -5668,21 +6177,15 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	while (true) {
 		int delta;
-		bool bypass = false;
 
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
 		if (nr_to_scan <= 0)
 			break;
 
-		trace_android_rvh_mglru_shrink_spec_lru(lruvec, sc, swappiness, &delta,
-							nr_to_scan, &scanned, &bypass);
-		if (bypass)
-			goto check_abort;
-
 		delta = evict_folios(lruvec, sc, swappiness);
 		if (!delta)
 			break;
-check_abort:
+
 		scanned += delta;
 		if (scanned >= nr_to_scan)
 			break;
@@ -5737,7 +6240,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (success && mem_cgroup_online(memcg))
 		return MEMCG_LRU_YOUNG;
 
-	if (!success && mem_cgroup_online(memcg) && lruvec_is_sizable(lruvec, sc))
+	if (!success && lruvec_is_sizable(lruvec, sc))
 		return 0;
 
 	/* one retry if offlined or too small */
@@ -5843,11 +6346,6 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	blk_finish_plug(&plug);
 }
 
-static unsigned long shrink_root_memcg_slab(gfp_t gfp_mask, int nid, int priority)
-{
-	return shrink_slab(gfp_mask, nid, root_mem_cgroup, priority);
-}
-
 #else /* !CONFIG_MEMCG */
 
 static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
@@ -5858,12 +6356,6 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	BUILD_BUG();
-}
-
-static unsigned long shrink_root_memcg_slab(gfp_t gfp_mask, int nid, int priority)
-{
-	BUILD_BUG();
-	return 0;
 }
 
 #endif
@@ -5894,13 +6386,11 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	if (current_is_kswapd())
 		sc->nr_reclaimed = 0;
 
-	if (mem_cgroup_disabled()) {
+	if (mem_cgroup_disabled())
 		shrink_one(&pgdat->__lruvec, sc);
-	} else {
-		shrink_root_memcg_slab(sc->gfp_mask, pgdat->node_id, sc->priority);
-		if (sc->nr_reclaimed < sc->nr_to_reclaim)
-			shrink_many(pgdat, sc);
-	}
+	else
+		shrink_many(pgdat, sc);
+
 	if (current_is_kswapd())
 		sc->nr_reclaimed += reclaimed;
 
@@ -6597,8 +7087,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	bool proportional_reclaim;
 	struct blk_plug plug;
 	bool bypass = false;
-	bool shrink_bypass = false;
-	unsigned int orig_may_deactivate = sc->may_deactivate;
 
 	if (lru_gen_enabled() && !root_reclaim(sc)) {
 		lru_gen_shrink_lruvec(lruvec, sc);
@@ -6606,8 +7094,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	}
 
 	get_scan_count(lruvec, sc, nr);
-
-	trace_android_vh_customize_lruvec_may_deactivate(lruvec, sc);
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
@@ -6627,16 +7113,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				sc->priority == DEF_PRIORITY);
 
 	blk_start_plug(&plug);
-	trace_android_rvh_shrink_spec_lru(lruvec, sc, &nr_reclaimed,
-					 nr_to_reclaim, proportional_reclaim,
-					 nr, &shrink_bypass);
-	if (shrink_bypass)
-		goto out;
-
-	trace_android_vh_reclaim_before_kswapd(&nr_reclaimed);
-	if (nr_reclaimed >= nr_to_reclaim)
-		goto out;
-
 	while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||
 					nr[LRU_INACTIVE_FILE]) {
 		unsigned long nr_anon, nr_file, percentage;
@@ -6706,9 +7182,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] = targets[lru] * (100 - percentage) / 100;
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
-
-out:
-	trace_android_vh_restore_may_deactivate(orig_may_deactivate, sc);
 	blk_finish_plug(&plug);
 	sc->nr_reclaimed += nr_reclaimed;
 	trace_android_vh_rebalance_anon_lru_bypass(&bypass);
@@ -6867,17 +7340,96 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
 }
 
+#ifdef CONFIG_MEMCOMP
+/*
+ * Packed payload writeback starts as soon as kswapd must work to
+ * rebalance the node, not only at direct-reclaim-level scarcity.
+ */
+static bool memcomp_writeback_node_below_mark(pg_data_t *pgdat,
+					      struct scan_control *sc,
+						  enum zone_watermarks mark)
+{
+	struct zone *zone;
+	bool found = false;
+	int reclaim_idx;
+	int z;
+
+	if (sc->reclaim_idx < 0)
+		return false;
+
+	reclaim_idx = min_t(int, sc->reclaim_idx, MAX_NR_ZONES - 1);
+	for (z = 0; z <= reclaim_idx; z++) {
+		zone = pgdat->node_zones + z;
+		if (!managed_zone(zone))
+			continue;
+		found = true;
+		if (zone_watermark_ok_safe(zone, 0, wmark_pages(zone, mark),
+					   reclaim_idx))
+			return false;
+	}
+
+	return found;
+}
+
+static bool memcomp_writeback_node_below_low(pg_data_t *pgdat,
+					     struct scan_control *sc)
+{
+	return memcomp_writeback_node_below_mark(pgdat, sc, WMARK_LOW);
+}
+
+static bool memcomp_writeback_node_under_min(pg_data_t *pgdat,
+					     struct scan_control *sc)
+{
+	return memcomp_writeback_node_below_mark(pgdat, sc, WMARK_MIN);
+}
+
+static bool memcomp_writeback_context_permitted(struct scan_control *sc)
+{
+	return root_reclaim(sc) && !cgroup_reclaim(sc) && !sc->proactive &&
+		!sc->hibernation_mode && !sc->order && sc->may_swap &&
+		sc->may_writepage && gfp_has_io_fs(sc->gfp_mask);
+}
+
+/*
+ * Keep packed writeback out of direct reclaim and out of the critical
+ * band: below min, kswapd reclaims the LRU undistracted while
+ * compression absorbs anonymous pages at a far better ratio than swap.
+ * Writeback only rides the moderate band between min and low, where
+ * kswapd has the spare capacity to drain the pool.  Scan priority alone
+ * does not open a scope.
+ */
+static bool memcomp_writeback_high_pressure(pg_data_t *pgdat, struct scan_control *sc)
+{
+	return current_is_kswapd() && lru_gen_enabled() &&
+		memcomp_writeback_context_permitted(sc) &&
+		memcomp_writeback_node_below_low(pgdat, sc) &&
+		!memcomp_writeback_node_under_min(pgdat, sc);
+}
+
+#endif
 static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 {
 	unsigned long nr_reclaimed, nr_scanned, nr_node_reclaimed;
 	struct lruvec *target_lruvec;
 	bool reclaimable = false;
+#ifdef CONFIG_MEMCOMP
+	bool memcomp_writeback;
+#endif
 
 	trace_android_vh_shrink_node(pgdat, sc->target_mem_cgroup);
+#ifdef CONFIG_MEMCOMP
+	memcomp_writeback = memcomp_writeback_high_pressure(pgdat, sc);
+	if (memcomp_writeback)
+		memcomp_reclaim_writeback_begin(pgdat->node_id, sc->reclaim_idx);
+#endif
 	if (lru_gen_enabled() && root_reclaim(sc)) {
 		memset(&sc->nr, 0, sizeof(sc->nr));
 		lru_gen_shrink_node(pgdat, sc);
+#ifdef CONFIG_MEMCOMP
+		goto out_memcomp_writeback;
+#else
 		return;
+#endif
 	}
 
 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
@@ -6978,6 +7530,11 @@ again:
 	 */
 	if (reclaimable)
 		pgdat->kswapd_failures = 0;
+#ifdef CONFIG_MEMCOMP
+out_memcomp_writeback:
+	if (memcomp_writeback)
+		memcomp_reclaim_writeback_end(pgdat->node_id);
+#endif
 }
 
 /*
@@ -7158,8 +7715,6 @@ static void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
 	target_lruvec->refaults[WORKINGSET_ANON] = refaults;
 	refaults = lruvec_page_state(target_lruvec, WORKINGSET_ACTIVATE_FILE);
 	target_lruvec->refaults[WORKINGSET_FILE] = refaults;
-
-	trace_android_vh_snapshot_refaults(target_memcg, pgdat);
 }
 
 static void modify_scan_control(struct scan_control *sc)
@@ -7468,7 +8023,6 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 	return nr_reclaimed;
 }
-EXPORT_SYMBOL_GPL(try_to_free_pages);
 
 #ifdef CONFIG_MEMCG
 
@@ -7645,9 +8199,6 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int highest_zoneidx)
 			mark = wmark_pages(zone, WMARK_PROMO);
 		else
 			mark = high_wmark_pages(zone);
-
-		trace_android_vh_mm_get_zone_mark(zone, &mark);
-
 		if (zone_watermark_ok_safe(zone, order, mark, highest_zoneidx))
 			return true;
 	}
@@ -7725,7 +8276,6 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	struct zone *zone;
 	int z;
 	unsigned long nr_reclaimed = sc->nr_reclaimed;
-	bool bypass = false;
 
 	/* Reclaim a number of pages proportional to the number of zones */
 	sc->nr_to_reclaim = 0;
@@ -7738,15 +8288,11 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	}
 	trace_android_rvh_kswapd_shrink_node(&sc->nr_to_reclaim);
 
-	trace_android_rvh_kswapd_shrink_node_bypass(&sc->nr_to_reclaim, &sc->nr_scanned,
-						    &sc->nr_reclaimed, &bypass);
-
 	/*
 	 * Historically care was taken to put equal pressure on all zones but
 	 * now pressure is applied based on node LRU order.
 	 */
-	if (!bypass)
-		shrink_node(pgdat, sc);
+	shrink_node(pgdat, sc);
 
 	/*
 	 * Fragmentation may mean that the system cannot be rebalanced for

@@ -43,6 +43,8 @@
 #include <linux/suspend.h>
 #include <linux/zswap.h>
 #include <linux/page_size_compat.h>
+#include <linux/plist.h>
+#include <linux/memcomp.h>
 
 #include <asm/tlbflush.h>
 #include <linux/swapops.h>
@@ -50,7 +52,6 @@
 #include "internal.h"
 #include "swap.h"
 #include <trace/hooks/swapfile.h>
-#include <trace/hooks/mm.h>
 
 static bool swap_count_continued(struct swap_info_struct *, pgoff_t,
 				 unsigned char);
@@ -989,6 +990,22 @@ static void add_to_avail_list(struct swap_info_struct *p)
 	spin_unlock(&swap_avail_lock);
 }
 
+#ifdef CONFIG_MEMCOMP
+int swap_memcomp_transport_alloc(struct swap_info_struct *si)
+{
+	/* Use virtual fallback for large swap areas, just like zeromap. */
+	si->memcomp_transport = kvcalloc(BITS_TO_LONGS((unsigned long)si->max),
+					 sizeof(unsigned long), GFP_KERNEL);
+	return si->memcomp_transport ? 0 : -ENOMEM;
+}
+
+void swap_memcomp_transport_free(struct swap_info_struct *si)
+{
+	kvfree(si->memcomp_transport);
+	si->memcomp_transport = NULL;
+}
+#endif
+
 static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			    unsigned int nr_entries)
 {
@@ -1019,6 +1036,9 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			swap_slot_free_notify(si->bdev, offset);
 		offset++;
 	}
+#ifdef CONFIG_MEMCOMP
+	swap_memcomp_transport_clear(si, begin, nr_entries);
+#endif
 	clear_shadow_from_swap_cache(si->type, begin, end);
 }
 
@@ -1311,7 +1331,6 @@ start_over:
 	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
 
 		trace_android_vh_get_swap_pages_bypass(si, entry_order, &skip_swap);
-		trace_android_rvh_get_swap_pages_bypass(si, entry_order, &skip_swap, swp_entries);
 		if (skip_swap)
 			continue;
 
@@ -1609,7 +1628,6 @@ static void swap_entry_range_free(struct swap_info_struct *p, swp_entry_t entry,
 	unsigned char *map = p->swap_map + offset;
 	unsigned char *map_end = map + nr_pages;
 	struct swap_cluster_info *ci;
-	trace_android_vh_check_swap_entry_range_free(p, &entry, nr_pages);
 
 	ci = lock_cluster(p, offset);
 	do {
@@ -1662,6 +1680,11 @@ void swap_free_nr(swp_entry_t entry, int nr_pages)
 	int nr;
 	struct swap_info_struct *sis;
 	unsigned long offset = swp_offset(entry);
+
+	if (is_memcomp_entry(entry)) {
+		memcomp_invalidate_nr(offset, nr_pages);
+		return;
+	}
 
 	sis = _swap_info_get(entry);
 	if (!sis)
@@ -1926,6 +1949,11 @@ void free_swap_and_cache_nr(swp_entry_t entry, int nr)
 	struct swap_info_struct *si;
 	bool any_only_cache = false;
 	unsigned long offset;
+
+	if (is_memcomp_entry(entry)) {
+		memcomp_invalidate_nr(swp_offset(entry), nr);
+		return;
+	}
 
 	if (non_swap_entry(entry))
 		return;
@@ -2378,8 +2406,6 @@ static int unuse_mm(struct mm_struct *mm, unsigned int type)
 	VMA_ITERATOR(vmi, mm, 0);
 
 	mmap_read_lock(mm);
-	if (check_stable_address_space(mm))
-		goto unlock;
 	for_each_vma(vmi, vma) {
 		if (vma->anon_vma && !is_vm_hugetlb_page(vma)) {
 			ret = unuse_vma(vma, type);
@@ -2389,7 +2415,6 @@ static int unuse_mm(struct mm_struct *mm, unsigned int type)
 
 		cond_resched();
 	}
-unlock:
 	mmap_read_unlock(mm);
 	return ret;
 }
@@ -2441,6 +2466,10 @@ static int try_to_unuse(unsigned int type)
 
 retry:
 	retval = shmem_unuse(type);
+	if (retval)
+		return retval;
+
+	retval = memcomp_swapoff(type);
 	if (retval)
 		return retval;
 
@@ -2855,7 +2884,6 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	set_current_oom_origin();
 	err = try_to_unuse(p->type);
 	clear_current_oom_origin();
-	trace_android_vh_swap_device_swapoff(p);
 
 	if (err) {
 		/* re-insert swap space back into swap_list */
@@ -2920,6 +2948,10 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	free_percpu(p->cluster_next_cpu);
 	p->cluster_next_cpu = NULL;
 	vfree(swap_map);
+#ifdef CONFIG_MEMCOMP
+	/* Device users and scans have drained; SWP_USED still prevents reuse. */
+	swap_memcomp_transport_free(p);
+#endif
 	kvfree(cluster_info);
 	/* Destroy swap account information */
 	swap_cgroup_swapoff(p->type);
@@ -3464,13 +3496,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		error = -EBUSY;
 		goto bad_swap_unlock_inode;
 	}
-	if (IS_ENCRYPTED(inode)) {
-		pr_warn_once(
-			"Filesystem-level encrypted swapfile '%s' is unsupported. Create a loop device over it, or use dm-crypt\n",
-			name->name);
-		error = -EINVAL;
-		goto bad_swap_unlock_inode;
-	}
 
 	/*
 	 * Read the swap header.
@@ -3511,7 +3536,12 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 	if (p->bdev && bdev_synchronous(p->bdev))
 		p->flags |= SWP_SYNCHRONOUS_IO;
 
-	trace_android_vh_adjust_swap_info_flags(&p->flags);
+#ifdef CONFIG_MEMCOMP
+	/* p->max is final; allocate before enable_swap_info publishes the device. */
+	error = swap_memcomp_transport_alloc(p);
+	if (error)
+		goto bad_swap_unlock_inode;
+#endif
 
 	if (p->bdev && bdev_nonrot(p->bdev)) {
 		int cpu, i;
@@ -3656,7 +3686,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 	mutex_unlock(&swapon_mutex);
 	atomic_inc(&proc_poll_event);
 	wake_up_interruptible(&proc_poll_wait);
-	trace_android_vh_swap_device_swapon(p);
 
 	error = 0;
 	goto out;
@@ -3676,6 +3705,10 @@ bad_swap:
 	inode = NULL;
 	destroy_swap_extents(p);
 	swap_cgroup_swapoff(p->type);
+#ifdef CONFIG_MEMCOMP
+	/* Clear the pointer before flags allow alloc_swap_info to reuse this p. */
+	swap_memcomp_transport_free(p);
+#endif
 	spin_lock(&swap_lock);
 	p->swap_file = NULL;
 	p->flags = 0;

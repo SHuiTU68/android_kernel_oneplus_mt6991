@@ -38,7 +38,10 @@
 #include <linux/sched/sysctl.h>
 #include <linux/memory-tiers.h>
 #include <linux/compat.h>
-#include <linux/cleanup.h>
+#include <linux/pagewalk.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/memcomp.h>
+#endif
 
 #include <asm/tlb.h>
 #include <asm/pgalloc.h>
@@ -74,7 +77,6 @@ static struct shrinker deferred_split_shrinker;
 static bool split_underused_thp = true;
 
 static atomic_t huge_zero_refcount;
-static spinlock_t huge_zero_lock = __SPIN_LOCK_UNLOCKED(huge_zero_lock);
 struct page *huge_zero_page __read_mostly;
 unsigned long huge_zero_pfn __read_mostly = ~0UL;
 unsigned long huge_anon_orders_always __read_mostly;
@@ -189,8 +191,7 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 static bool get_huge_zero_page(void)
 {
 	struct page *zero_page;
-
-	/* Paired with atomic_set_release(). */
+retry:
 	if (likely(atomic_inc_not_zero(&huge_zero_refcount)))
 		return true;
 
@@ -200,22 +201,17 @@ static bool get_huge_zero_page(void)
 		count_vm_event(THP_ZERO_PAGE_ALLOC_FAILED);
 		return false;
 	}
-
-	/* Paired with critical section in shrink_huge_zero_page_scan(). */
-	spin_lock(&huge_zero_lock);
-	if (huge_zero_page) {
-		/* Somebody else already installed it. */
-		atomic_inc(&huge_zero_refcount);
-		spin_unlock(&huge_zero_lock);
+	preempt_disable();
+	if (cmpxchg(&huge_zero_page, NULL, zero_page)) {
+		preempt_enable();
 		__free_pages(zero_page, compound_order(zero_page));
-		return true;
+		goto retry;
 	}
-	WRITE_ONCE(huge_zero_page, zero_page);
 	WRITE_ONCE(huge_zero_pfn, page_to_pfn(zero_page));
-	/* Paired with atomic_inc_not_zero(). +1 for shrinker pin. */
-	atomic_set_release(&huge_zero_refcount, 2);
-	spin_unlock(&huge_zero_lock);
 
+	/* We take additional reference here. It will be put back by shrinker */
+	atomic_set(&huge_zero_refcount, 2);
+	preempt_enable();
 	count_vm_event(THP_ZERO_PAGE_ALLOC);
 	return true;
 }
@@ -259,22 +255,15 @@ static unsigned long shrink_huge_zero_page_count(struct shrinker *shrink,
 static unsigned long shrink_huge_zero_page_scan(struct shrinker *shrink,
 				       struct shrink_control *sc)
 {
-	struct page *zero_page;
-
-	/* Paired with critical section in get_huge_zero_page(). */
-	scoped_guard(spinlock, &huge_zero_lock) {
-		/* Paired with atomic_inc_not_zero() in get_huge_zero_page(). */
-		if (atomic_cmpxchg(&huge_zero_refcount, 1, 0) != 1)
-			return 0;
-
-		zero_page = huge_zero_page;
-		VM_WARN_ON_ONCE(!zero_page);
-		WRITE_ONCE(huge_zero_page, NULL);
+	if (atomic_cmpxchg(&huge_zero_refcount, 1, 0) == 1) {
+		struct page *zero_page = xchg(&huge_zero_page, NULL);
+		BUG_ON(zero_page == NULL);
 		WRITE_ONCE(huge_zero_pfn, ~0UL);
+		__free_pages(zero_page, compound_order(zero_page));
+		return HPAGE_PMD_NR;
 	}
 
-	__free_pages(zero_page, compound_order(zero_page));
-	return HPAGE_PMD_NR;
+	return 0;
 }
 
 static struct shrinker huge_zero_page_shrinker = {
@@ -2617,9 +2606,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			if (!folio_test_referenced(folio) && pmd_young(old_pmd))
 				folio_set_referenced(folio);
 			folio_remove_rmap_pmd(folio, page, vma);
-			add_mm_counter(mm, mm_counter_file(folio), -HPAGE_PMD_NR);
 			folio_put(folio);
-			return;
 		}
 		add_mm_counter(mm, mm_counter_file(folio), -HPAGE_PMD_NR);
 		return;
@@ -3264,7 +3251,7 @@ static void __split_huge_page_tail(struct folio *folio, int tail,
 }
 
 static void __split_huge_page(struct page *page, struct list_head *list,
-		pgoff_t end, struct address_space *mapping)
+		pgoff_t end)
 {
 	struct folio *folio = page_folio(page);
 	struct page *head = &folio->page;
@@ -3345,16 +3332,6 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 		shmem_uncharge(head->mapping->host, nr_dropped);
 	remap_page(folio, nr);
 
-	/*
-	 * Drop the mapping while the head page is still locked and thus pins
-	 * the inode. The loop below may free the after-split subpages --
-	 * including the head, when @page is a tail beyond EOF that the split
-	 * dropped from the page cache -- which could otherwise let the inode,
-	 * and @mapping, be freed before this unlock.
-	 */
-	if (mapping)
-		i_mmap_unlock_read(mapping);
-
 	for (i = 0; i < nr; i++) {
 		struct page *subpage = folio_dst_page(folio, i);
 
@@ -3376,7 +3353,7 @@ static void __split_huge_page(struct page *page, struct list_head *list,
 }
 
 /* Racy check whether the huge page can be split */
-static bool can_split_folio(struct folio *folio, int *pextra_pins)
+bool can_split_folio(struct folio *folio, int *pextra_pins)
 {
 	int extra_pins;
 
@@ -3421,7 +3398,6 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 	int extra_pins, ret;
 	pgoff_t end;
 	bool is_hzp;
-	bool bypass = false;
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_large(folio), folio);
@@ -3434,6 +3410,14 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 
 	if (folio_test_writeback(folio))
 		return -EBUSY;
+#ifdef CONFIG_MEMCOMP
+	if (is_anon && folio_test_swapbacked(folio) &&
+	    !folio_test_swapcache(folio) &&
+	    folio_memcomp_reserved(folio)) {
+		memcomp_count_split_refused(folio);
+		return -EBUSY;
+	}
+#endif
 
 	if (is_anon) {
 		/*
@@ -3491,10 +3475,6 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 		if (shmem_mapping(mapping))
 			end = shmem_fallocend(mapping->host, end);
 	}
-
-	trace_android_vh_mm_split_huge_page_bypass(page, list, &ret, &bypass);
-	if (bypass)
-		goto out_unlock;
 
 	/*
 	 * Racy check if we can split the page, before unmap_folio() will
@@ -3565,9 +3545,7 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 		}
 	}
 
-	__split_huge_page(page, list, end, mapping);
-	/* __split_huge_page() dropped the i_mmap lock */
-	mapping = NULL;
+	__split_huge_page(page, list, end);
 	if (ret) {
 fail:
 		if (mapping)
@@ -3653,7 +3631,10 @@ void deferred_split_folio(struct folio *folio, bool partially_mapped)
 	if (folio_order(folio) <= 1)
 		return;
 
-	if (!partially_mapped && !split_underused_thp)
+	/* Then thp_underused() is always false. */
+	if (!partially_mapped &&
+	    (!split_underused_thp ||
+	     khugepaged_max_ptes_none == HPAGE_PMD_NR - 1))
 		return;
 
 	/*
@@ -3691,6 +3672,36 @@ void deferred_split_folio(struct folio *folio, bool partially_mapped)
 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
 }
 
+#ifdef CONFIG_MEMCOMP
+/*
+ * Every page of @folio is mapped again, as when memcomp puts back the
+ * PTEs that reclaim replaced with its tokens before a store failed.  Undo
+ * deferred_split_folio(folio, true), so that neither reclaim nor the
+ * shrinker splits the folio as partially mapped; the shrinker drops it
+ * from the queue once it finds it no longer is.
+ *
+ * Called with the folio locked, which keeps split_folio() away.  The
+ * mapped count is read under split_queue_lock: an unmap that the read
+ * misses sets the flag again under that lock once it is dropped.
+ */
+void deferred_split_folio_remapped(struct folio *folio)
+{
+	struct deferred_split *ds_queue;
+	unsigned long flags;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+	if (!folio_test_partially_mapped(folio))
+		return;
+
+	ds_queue = get_deferred_split_queue(folio);
+	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
+	if (folio_test_partially_mapped(folio) &&
+	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio))
+		__folio_clear_partially_mapped(folio);
+	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
+}
+#endif /* CONFIG_MEMCOMP */
+
 static unsigned long deferred_split_count(struct shrinker *shrink,
 		struct shrink_control *sc)
 {
@@ -3708,37 +3719,89 @@ static unsigned long deferred_split_count(struct shrinker *shrink,
 	return READ_ONCE(ds_queue->split_queue_len);
 }
 
+/*
+ * A folio in one of the two youngest generations is likely still being
+ * filled, as a large anon folio is right after its fault.  Look at it again
+ * when it has aged, rather than split it for pages it is about to use.  So
+ * too a folio off the LRU, which reclaim or migration has taken: a split
+ * would fail on their reference anyway.
+ */
+static bool thp_still_young(struct folio *folio)
+{
+#ifdef CONFIG_LRU_GEN
+	int gen = folio_lru_gen(folio);
+	bool young;
+
+	if (!lru_gen_enabled())
+		return false;
+	if (gen < 0)
+		return true;
+
+	rcu_read_lock();
+	young = lru_gen_is_active(folio_lruvec(folio), gen);
+	rcu_read_unlock();
+	return young;
+#else
+	return false;
+#endif
+}
+
 static bool thp_underused(struct folio *folio)
 {
 	int num_zero_pages = 0, num_filled_pages = 0;
-	void *kaddr;
+	int nr = folio_nr_pages(folio);
+	/* max_ptes_none applies to a PMD; scale it down to the folio. */
+	int max_ptes_none = khugepaged_max_ptes_none >>
+			    (HPAGE_PMD_ORDER - folio_order(folio));
 	int i;
 
-	if (khugepaged_max_ptes_none == HPAGE_PMD_NR - 1)
+	/*
+	 * Splitting an mTHP gives up its contiguous mapping and has reclaim
+	 * compress it page by page, so keep one that is at least half used.
+	 */
+	if (folio_order(folio) < HPAGE_PMD_ORDER)
+		max_ptes_none = max(max_ptes_none, nr / 2);
+
+	if (max_ptes_none >= nr - 1)
+		return false;
+
+	if (folio_test_hwpoison(folio) || folio_test_has_hwpoisoned(folio))
 		return false;
 
 	for (i = 0; i < folio_nr_pages(folio); i++) {
-		kaddr = kmap_local_folio(folio, i * PAGE_SIZE);
-		if (!memchr_inv(kaddr, 0, PAGE_SIZE)) {
-			num_zero_pages++;
-			if (num_zero_pages > khugepaged_max_ptes_none) {
-				kunmap_local(kaddr);
+		if (pages_identical(folio_page(folio, i), ZERO_PAGE(0))) {
+			if (++num_zero_pages > max_ptes_none)
 				return true;
-			}
 		} else {
 			/*
 			 * Another path for early exit once the number
 			 * of non-zero filled pages exceeds threshold.
 			 */
-			num_filled_pages++;
-			if (num_filled_pages >= HPAGE_PMD_NR - khugepaged_max_ptes_none) {
-				kunmap_local(kaddr);
+			if (++num_filled_pages >= nr - max_ptes_none)
 				return false;
-			}
 		}
-		kunmap_local(kaddr);
 	}
 	return false;
+}
+
+/*
+ * Take a folio that is not partially mapped off the scan's list, under the
+ * lock: a racing unmap that finds it still listed would not queue it again.
+ */
+static bool thp_unqueue_used(struct deferred_split *ds_queue,
+			     struct folio *folio)
+{
+	unsigned long flags;
+	bool unqueued = false;
+
+	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
+	if (!folio_test_partially_mapped(folio)) {
+		list_del_init(&folio->_deferred_list);
+		ds_queue->split_queue_len--;
+		unqueued = true;
+	}
+	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
+	return unqueued;
 }
 
 static unsigned long deferred_split_scan(struct shrinker *shrink,
@@ -3749,7 +3812,7 @@ static unsigned long deferred_split_scan(struct shrinker *shrink,
 	unsigned long flags;
 	LIST_HEAD(list);
 	struct folio *folio, *next, *prev = NULL;
-	int split = 0, removed = 0;
+	int split = 0;
 
 #ifdef CONFIG_MEMCG
 	if (sc->memcg)
@@ -3760,7 +3823,14 @@ static unsigned long deferred_split_scan(struct shrinker *shrink,
 	/* Take pin on all head pages to avoid freeing them under us */
 	list_for_each_entry_safe(folio, next, &ds_queue->split_queue,
 							_deferred_list) {
-		if (folio_try_get(folio)) {
+		if (!folio_test_lru(folio)) {
+			/*
+			 * Not yet added to the LRU, or isolated by reclaim or
+			 * migration: a pin now would only make them fail.
+			 */
+			list_move_tail(&folio->_deferred_list,
+				       &ds_queue->split_queue);
+		} else if (folio_try_get(folio)) {
 			list_move(&folio->_deferred_list, &list);
 		} else {
 			/* We lost race with folio_put() */
@@ -3777,14 +3847,23 @@ static unsigned long deferred_split_scan(struct shrinker *shrink,
 	list_for_each_entry_safe(folio, next, &list, _deferred_list) {
 		bool did_split = false;
 		bool underused = false;
+		bool young = false;
 
 		if (!folio_test_partially_mapped(folio)) {
+			young = thp_still_young(folio);
+			if (young)
+				goto next;
 			underused = thp_underused(folio);
 			if (!underused)
 				goto next;
 		}
 		if (!folio_trylock(folio))
 			goto next;
+		/* Mapped whole again since, as by a memcomp rollback? */
+		if (!underused && !folio_test_partially_mapped(folio)) {
+			folio_unlock(folio);
+			goto next;
+		}
 		if (!split_folio(folio)) {
 			did_split = true;
 			split++;
@@ -3796,16 +3875,16 @@ next:
 		 * Only add back to the queue if folio is partially mapped.
 		 * If thp_underused returns false, or if split_folio fails
 		 * in the case it was underused, then consider it used and
-		 * don't add it back to split_queue.
+		 * don't add it back to split_queue.  A young folio stays
+		 * queued until it is old enough to tell.
 		 */
 		if (did_split) {
 			; /* folio already removed from list */
-		} else if (!folio_test_partially_mapped(folio)) {
-			list_del_init(&folio->_deferred_list);
-			removed++;
+		} else if (!young && thp_unqueue_used(ds_queue, folio)) {
+			; /* folio removed from list */
 		} else {
 			/*
-			 * That unlocked list_del_init() above would be unsafe,
+			 * An unlocked list_del_init() would be unsafe,
 			 * unless its folio is separated from any earlier folios
 			 * left on the list (which may be concurrently unqueued)
 			 * by one safe folio with refcount still raised.
@@ -3818,7 +3897,6 @@ next:
 
 	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
 	list_splice_tail(&list, &ds_queue->split_queue);
-	ds_queue->split_queue_len -= removed;
 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
 
 	if (prev)

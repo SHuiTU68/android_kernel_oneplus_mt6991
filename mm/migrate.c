@@ -50,6 +50,8 @@
 #include <linux/random.h>
 #include <linux/sched/sysctl.h>
 #include <linux/memory-tiers.h>
+#include <linux/pagewalk.h>
+#include <linux/memcomp.h>
 
 #include <asm/tlbflush.h>
 
@@ -181,6 +183,32 @@ void putback_movable_pages(struct list_head *l)
 	}
 }
 EXPORT_SYMBOL_GPL(putback_movable_pages);
+
+/* Must be called with an elevated refcount on the non-hugetlb folio */
+bool isolate_folio_to_list(struct folio *folio, struct list_head *list)
+{
+	bool isolated, lru;
+
+	if (folio_test_hugetlb(folio))
+		return isolate_hugetlb(folio, list);
+
+	lru = !__folio_test_movable(folio);
+	if (lru)
+		isolated = folio_isolate_lru(folio);
+	else
+		isolated = isolate_movable_page(&folio->page,
+						ISOLATE_UNEVICTABLE);
+
+	if (!isolated)
+		return false;
+
+	list_add(&folio->lru, list);
+	if (lru)
+		node_stat_add_folio(folio, NR_ISOLATED_ANON +
+				    folio_is_file_lru(folio));
+
+	return true;
+}
 
 /*
  * Restore a potential migration pte to a working pte entry
@@ -705,13 +733,20 @@ int migrate_folio_extra(struct address_space *mapping, struct folio *dst,
 		struct folio *src, enum migrate_mode mode, int extra_count)
 {
 	int rc;
+	int memcomp_migrated;
 
 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
 
-	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+	memcomp_migrated = memcomp_migrate_folio(dst, src);
+	if (memcomp_migrated < 0)
+		return memcomp_migrated;
 
-	if (rc != MIGRATEPAGE_SUCCESS)
+	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+	if (rc != MIGRATEPAGE_SUCCESS) {
+		if (memcomp_migrated > 0)
+			memcomp_migrate_folio_rollback(dst, src);
 		return rc;
+	}
 
 	if (mode != MIGRATE_SYNC_NO_COPY)
 		folio_migrate_copy(dst, src);
