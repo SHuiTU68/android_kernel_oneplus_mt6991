@@ -18,6 +18,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/uleds.h>
 #include <linux/of.h>
 #include "leds.h"
@@ -672,14 +673,31 @@ void devm_led_classdev_unregister(struct device *dev,
 }
 EXPORT_SYMBOL_GPL(devm_led_classdev_unregister);
 
+extern struct workqueue_struct *leds_wq;
+
 static int __init leds_init(void)
 {
-	return class_register(&leds_class);
+	int ret;
+
+	leds_wq = alloc_workqueue("leds", 0, 0);
+	if (!leds_wq)
+		return -ENOMEM;
+
+	ret = class_register(&leds_class);
+	if (ret) {
+		destroy_workqueue(leds_wq);
+		leds_wq = NULL;
+	}
+	return ret;
 }
 
 static void __exit leds_exit(void)
 {
 	class_unregister(&leds_class);
+	if (leds_wq) {
+		destroy_workqueue(leds_wq);
+		leds_wq = NULL;
+	}
 }
 
 subsys_initcall(leds_init);
