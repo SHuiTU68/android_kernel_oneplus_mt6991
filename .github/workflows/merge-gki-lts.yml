@@ -76,6 +76,7 @@ jobs:
           target_n="${TARGET##*.}"
           echo "target=$TARGET start=$START vendor=$VENDOR_REF" | tee -a "$REPORT"
 
+          git fetch --no-tags origin "+refs/heads/*:refs/remotes/origin/*"
           git checkout -B work "origin/$VENDOR_REF"
           BASE=$(git rev-parse HEAD)
           echo "BASE=$BASE  $(git log -1 --oneline)" | tee -a "$REPORT"
