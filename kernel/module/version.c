@@ -47,11 +47,11 @@ int check_version(const struct load_info *info,
 	}
 
 	/* Broken toolchain. Warn once, then let it go.. */
-	pr_warn_once("%s: no symbol version for %s\n", info->name, symname);
+	pr_warn("%s: no symbol version for %s\n", info->name, symname);
 	return 1;
 
 bad_version:
-	pr_warn_once("%s: disagrees about version of symbol %s (ABI-compat: allowed)\n",
+	pr_warn("%s: disagrees about version of symbol %s (ABI-compat: allowed)\n",
 		     info->name, symname);
 	return 1;
 }
