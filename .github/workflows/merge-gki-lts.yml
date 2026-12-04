@@ -55,9 +55,20 @@ jobs:
           set -euo pipefail
           git config user.name  "dsh-merge-bot"
           git config user.email "dsh-merge-bot@users.noreply.github.com"
-          git remote add gki https://kernel.googlesource.com/kernel/common
+          git remote add gki https://android.googlesource.com/kernel/common
           echo "fetching google android15-6.6-lts (full, this takes a while)"
-          git fetch --no-tags --progress gki "android15-6.6-lts:refs/remotes/gki/android15-6.6-lts"
+          GKI_OK=0
+          for URL in https://android.googlesource.com/kernel/common https://kernel.googlesource.com/kernel/common; do
+            git remote set-url gki "$URL" 2>/dev/null || git remote add gki "$URL"
+            echo "trying $URL"
+            if git fetch --no-tags --progress gki "android15-6.6-lts:refs/remotes/gki/android15-6.6-lts"; then
+              GKI_OK=1
+              echo "fetched from $URL"
+              break
+            fi
+            echo "::warning::fetch failed from $URL"
+          done
+          if [ "$GKI_OK" != 1 ]; then echo "all GKI remotes failed"; exit 1; fi
           git log --oneline -5 refs/remotes/gki/android15-6.6-lts
           grep -m1 '^SUBLEVEL' <(git show refs/remotes/gki/android15-6.6-lts:Makefile) || true
 
