@@ -181,6 +181,11 @@ jobs:
           #    adds CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX, which changes the layout
           #    of struct task_struct and therefore the module ABI.
           git checkout "$BASE" -- arch/arm64/configs/gki_defconfig
+          # 3) fs/f2fs is vendor-owned: keep the whole subsystem (and its trace header)
+          #    on the vendor side. Upstream checkpoint.c calls trace_f2fs_fault_report()
+          #    and FAULT_ALL, which only upstream's f2fs.h declares; mixing upstream
+          #    sources with the vendor header breaks the build in both directions.
+          git checkout "$BASE" -- fs/f2fs include/trace/events/f2fs.h
           # 2) include/trace/hooks/*.h: use the upstream header as the base and
           #    re-append hook declarations that only the vendor tree carries. The
           #    three-way merge otherwise keeps both copies (duplicate DECLARE_HOOK)
