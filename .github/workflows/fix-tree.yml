@@ -1,0 +1,62 @@
+name: Overlay vendor paths onto a branch
+
+# Fast, targeted counterpart to the full re-merge: takes a list of paths from a
+# source ref (normally the vendor branch) and commits them onto an existing
+# merged branch. Used when the merged tree mixes an upstream subsystem with a
+# vendor file that still calls the old API.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to fix (pushed in place)'
+        required: true
+        default: 'lts-gki-6.6.163'
+      source_ref:
+        description: 'Ref to take the paths from'
+        required: true
+        default: 'oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra'
+      paths:
+        description: 'Space separated paths to overlay from source_ref'
+        required: true
+        default: 'include/linux/fsverity.h fs/verity'
+      message:
+        description: 'Commit message'
+        required: true
+        default: 'gki-lts: keep vendor fsverity API together with vendor f2fs'
+
+permissions:
+  contents: write
+
+jobs:
+  overlay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.branch }}
+
+      - name: Overlay paths
+        run: |
+          set -euo pipefail
+          git config user.name  "dsh-merge-bot"
+          git config user.email "dsh-merge-bot@users.noreply.github.com"
+          git fetch --no-tags origin "+refs/heads/*:refs/remotes/origin/*"
+          SRC="origin/${{ inputs.source_ref }}"
+          echo "source: $SRC $(git log -1 --oneline "$SRC")"
+          for p in ${{ inputs.paths }}; do
+            if git checkout "$SRC" -- "$p" 2>/dev/null; then
+              echo "  took $p"
+            else
+              echo "::warning::path not found in $SRC: $p"
+            fi
+          done
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing changed"
+            exit 0
+          fi
+          git commit -q -m "${{ inputs.message }}"
+          git push origin "HEAD:refs/heads/${{ inputs.branch }}"
+          echo "pushed $(git rev-parse HEAD)"
