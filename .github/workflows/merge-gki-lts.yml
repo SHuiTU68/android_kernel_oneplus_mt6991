@@ -245,6 +245,35 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -q -m "gki-lts: restore vendor gki_defconfig and unify trace/hooks headers"
           fi
+          # 4) Known post-merge fixes. These are re-applied on every re-merge because
+          #    each one lives in a vendor-owned file that the merge keeps on the
+          #    vendor side, while the breakage comes from upstream's side of the tree.
+          #    a) drivers/android/vendor_hooks.c: upstream sources now reference the
+          #       rcu.h / sound.h trace hooks; the vendor copy has neither the
+          #       includes nor the EXPORT_TRACEPOINT_SYMBOL_GPL lines -> link error.
+          #    b) kernel/module/version.c: vendor modules built against 6.6.118 carry
+          #       drifted __versions CRCs; without ABI-compat init fails with ENOEXEC
+          #       ("disagrees about version of symbol module_layout") and loops.
+          #    c) drivers/leds/led-class.c: upstream led-core.c queues
+          #       set_brightness_work on leds_wq, but the vendor led-class.c never
+          #       creates it -> NULL deref on the first brightness write.
+          FIXES_REF="${FIXES_REF:-origin/lts-gki-6.6.156-v8}"
+          if git rev-parse --verify -q "$FIXES_REF" >/dev/null 2>&1; then
+            for f in drivers/android/vendor_hooks.c kernel/module/version.c drivers/leds/led-class.c; do
+              if git checkout "$FIXES_REF" -- "$f" 2>/dev/null; then
+                echo "  fixup $f" | tee -a "$REPORT"
+              else
+                echo "::warning::could not take $f from $FIXES_REF (upstream may have renamed it)"
+              fi
+            done
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -q -m "gki-lts: re-apply known post-merge fixes (vendor_hooks, abi-compat, leds wq)"
+            fi
+          else
+            echo "::warning::FIXES_REF $FIXES_REF not found; skipping known fixes"
+          fi
+
           TREES[$target_n]=$(git rev-parse 'HEAD^{tree}')
           # Rebuild the branch as a clean linear chain of squashed merge commits so the
           # enormous Google ancestry is never pushed. Each step keeps its own commit so
