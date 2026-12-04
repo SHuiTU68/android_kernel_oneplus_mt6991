@@ -1,0 +1,114 @@
+name: Port nakixii memcomp v1 series onto kernel branch
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "基座分支或 commit"
+        required: false
+        default: "lts-gki-6.6.156-v8"
+      target_branch:
+        description: "输出分支"
+        required: false
+        default: "memcomp-v1-6.6"
+      skip_numbers:
+        description: "跳过的补丁编号（空格分隔，例如 0004 0013）"
+        required: false
+        default: ""
+      push_branch:
+        description: "是否推送结果分支"
+        type: boolean
+        required: false
+        default: true
+permissions:
+  contents: write
+jobs:
+  port:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.base_ref }}
+
+      - name: 下载并排序补丁
+        run: |
+          set -eux
+          mkdir -p /tmp/pt
+          curl -fsSL "https://api.github.com/repos/nakixii/memcomp/contents/patches/v1" -o /tmp/pt/list.json
+          python3 - <<'PYLIST'
+          import json
+          j = json.load(open('/tmp/pt/list.json'))
+          names = sorted(x['name'] for x in j if x['name'].endswith('.patch') and '-0000-' not in x['name'])
+          open('/tmp/pt/order.txt','w').write('\n'.join(names) + '\n')
+          print(len(names), 'patches')
+          PYLIST
+          cat /tmp/pt/order.txt
+          while read -r n; do
+            curl -fsSL "https://raw.githubusercontent.com/nakixii/memcomp/main/patches/v1/$n" -o "/tmp/pt/$n"
+            echo "got $n $(wc -c < "/tmp/pt/$n")"
+          done < /tmp/pt/order.txt
+
+      - name: 逐个打补丁
+        run: |
+          set -u
+          git config user.name "dsh-porter"
+          git config user.email "porter@localhost"
+          : > /tmp/pt/status.txt
+          SKIP=" ${{ inputs.skip_numbers }} "
+          while read -r f; do
+            NUM=$(echo "$f" | sed -E 's/^v1-([0-9]{4})-.*/\1/')
+            case "$SKIP" in *" $NUM "*) echo "SKIP $f"; echo "SKIP $f" >> /tmp/pt/status.txt; continue;; esac
+            echo "===== $f"
+            if git apply --3way --whitespace=nowarn "/tmp/pt/$f" 2>/tmp/pt/e_$NUM; then
+              echo "APPLIED $f" >> /tmp/pt/status.txt
+            else
+              echo "--- 3way failed, retry with --reject"
+              sed -n '1,40p' /tmp/pt/e_$NUM
+              git apply --reject --whitespace=nowarn "/tmp/pt/$f" >/tmp/pt/r_$NUM 2>&1
+              echo "REJECTED $f" >> /tmp/pt/status.txt
+              grep -E '^(error|Applying|Hunk|Rejected)' /tmp/pt/r_$NUM | head -30
+            fi
+            git add -A
+            git -c core.hooksPath=/dev/null commit -q -m "port(memcomp): $f" || echo "NOTHING_COMMITTED $f"
+            git log --oneline -1
+          done < /tmp/pt/order.txt
+          echo "---- status ----"
+          cat /tmp/pt/status.txt
+
+      - name: 调整 defconfig（关闭 zram/zswap，开启 memcomp）
+        run: |
+          set -u
+          D=arch/arm64/configs/gki_defconfig
+          cp "$D" /tmp/pt/gki_defconfig.orig
+          sed -i -E '/^CONFIG_ZRAM(=|_)/d; /^# CONFIG_ZRAM/d; /^CONFIG_ZSWAP/d; /^# CONFIG_ZSWAP/d; /^CONFIG_ZSMALLOC/d; /^# CONFIG_ZSMALLOC/d; /^CONFIG_MEMCOMP/d; /^# CONFIG_MEMCOMP/d' "$D"
+          printf '%s\n' 'CONFIG_SWAP=y' 'CONFIG_ZSMALLOC=y' '# CONFIG_ZRAM is not set' '# CONFIG_ZSWAP is not set' 'CONFIG_MEMCOMP=y' 'CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"' >> "$D"
+          tail -20 "$D"
+          git add -A
+          git -c core.hooksPath=/dev/null commit -q -m "config: enable MEMCOMP, disable ZRAM/ZSWAP" || echo "NOTHING_COMMITTED config"
+
+      - name: 汇总诊断
+        if: always()
+        run: |
+          set -u
+          mkdir -p /tmp/out
+          cat /tmp/pt/status.txt > /tmp/out/status.txt 2>/dev/null || true
+          find . -name '*.rej' -size +0 > /tmp/out/rej-list.txt 2>/dev/null || true
+          find . -name '*.rej' -size +0 -exec sh -c 'echo "### $1"; sed -n "1,60p" "$1"' _ {} \; > /tmp/out/rejects.txt 2>/dev/null || true
+          cp /tmp/pt/e_* /tmp/out/ 2>/dev/null || true
+          wc -l /tmp/out/rejects.txt 2>/dev/null || true
+          git log --oneline -25 > /tmp/out/log.txt
+          git status --short | head -50
+
+      - name: 上传诊断
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memcomp-port-report
+          path: /tmp/out/
+
+      - name: 推送分支
+        if: always() && inputs.push_branch
+        run: |
+          set -u
+          git push --force origin "HEAD:refs/heads/${{ inputs.target_branch }}" && echo "pushed ${{ inputs.target_branch }}" || echo "PUSH_FAILED"
