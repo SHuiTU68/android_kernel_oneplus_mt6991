@@ -186,7 +186,7 @@ jobs:
           #    three-way merge otherwise keeps both copies (duplicate DECLARE_HOOK)
           #    or drops upstream hooks that newly merged call sites still use.
           GKI_TIP=$(git rev-parse refs/remotes/gki/android15-6.6-lts)
-          sed -e 's/^          //' > /tmp/unify_hooks.py <<'PYHOOKS'
+          cat > /tmp/unify_hooks.py <<'PYHOOKS'
           import subprocess, re, sys
 
           tip = sys.argv[1]
