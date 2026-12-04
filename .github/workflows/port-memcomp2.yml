@@ -10,6 +10,14 @@ on:
         description: "输出分支"
         required: false
         default: "memcomp-v1-6.6"
+      patch_base:
+        description: "补丁来源 URL 前缀"
+        required: false
+        default: "https://raw.githubusercontent.com/nakixii/memcomp/main/patches/v1"
+      order_file:
+        description: "可选：仓库内补丁顺序文件（每行一个 URL），留空则用 GitHub API 列 patches/v1"
+        required: false
+        default: ""
       skip_numbers:
         description: "跳过的补丁编号（空格分隔，例如 0004 0013）"
         required: false
@@ -24,50 +32,59 @@ permissions:
 jobs:
   port:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           ref: ${{ inputs.base_ref }}
 
-      - name: 下载并排序补丁
+      - name: 准备补丁列表
         run: |
-          set -eux
+          set +e
           mkdir -p /tmp/pt
-          curl -fsSL "https://api.github.com/repos/nakixii/memcomp/contents/patches/v1" -o /tmp/pt/list.json
-          python3 - <<'PYLIST'
+          if [ -n "${{ inputs.order_file }}" ]; then
+            cp "${{ inputs.order_file }}" /tmp/pt/order.txt
+          else
+            curl -fsSL "https://api.github.com/repos/nakixii/memcomp/contents/patches/v1" -o /tmp/pt/list.json || exit 1
+            python3 - <<'PYLIST'
           import json
           j = json.load(open('/tmp/pt/list.json'))
           names = sorted(x['name'] for x in j if x['name'].endswith('.patch') and '-0000-' not in x['name'])
-          open('/tmp/pt/order.txt','w').write('\n'.join(names) + '\n')
+          open('/tmp/pt/names.txt','w').write('\n'.join(names) + '\n')
           print(len(names), 'patches')
           PYLIST
+            sed 's#^#https://raw.githubusercontent.com/nakixii/memcomp/main/patches/v1/#' /tmp/pt/names.txt > /tmp/pt/order.txt
+          fi
           cat /tmp/pt/order.txt
-          while read -r n; do
-            curl -fsSL "https://raw.githubusercontent.com/nakixii/memcomp/main/patches/v1/$n" -o "/tmp/pt/$n"
-            echo "got $n $(wc -c < "/tmp/pt/$n")"
+          while read -r u; do
+            [ -n "$u" ] || continue
+            n=$(basename "$u")
+            curl -fsSL "$u" -o "/tmp/pt/$n" || echo "DOWNLOAD_FAIL $n"
+            echo "got $n $(wc -c < "/tmp/pt/$n" 2>/dev/null) bytes"
           done < /tmp/pt/order.txt
 
       - name: 逐个打补丁
         run: |
-          set -u
+          set +e
           git config user.name "dsh-porter"
           git config user.email "porter@localhost"
           : > /tmp/pt/status.txt
           SKIP=" ${{ inputs.skip_numbers }} "
-          while read -r f; do
+          while read -r u; do
+            [ -n "$u" ] || continue
+            f=$(basename "$u")
             NUM=$(echo "$f" | sed -E 's/^v1-([0-9]{4})-.*/\1/')
             case "$SKIP" in *" $NUM "*) echo "SKIP $f"; echo "SKIP $f" >> /tmp/pt/status.txt; continue;; esac
             echo "===== $f"
             if git apply --3way --whitespace=nowarn "/tmp/pt/$f" 2>/tmp/pt/e_$NUM; then
-              echo "APPLIED $f" >> /tmp/pt/status.txt
+              echo "APPLIED3WAY $f" >> /tmp/pt/status.txt
+            elif patch -p1 --forward --fuzz=3 --no-backup-if-mismatch -i "/tmp/pt/$f" >/tmp/pt/p_$NUM 2>&1; then
+              echo "APPLIED_FUZZ $f" >> /tmp/pt/status.txt
             else
-              echo "--- 3way failed, retry with --reject"
-              sed -n '1,40p' /tmp/pt/e_$NUM
               git apply --reject --whitespace=nowarn "/tmp/pt/$f" >/tmp/pt/r_$NUM 2>&1
               echo "REJECTED $f" >> /tmp/pt/status.txt
-              grep -E '^(error|Applying|Hunk|Rejected)' /tmp/pt/r_$NUM | head -30
+              grep -E '^(error:|Applying|Hunk|Rejected)' /tmp/pt/r_$NUM | head -40
             fi
             git add -A
             git -c core.hooksPath=/dev/null commit -q -m "port(memcomp): $f" || echo "NOTHING_COMMITTED $f"
@@ -75,10 +92,11 @@ jobs:
           done < /tmp/pt/order.txt
           echo "---- status ----"
           cat /tmp/pt/status.txt
+          find . -name '*.rej' -size +0 | head -60
 
       - name: 调整 defconfig（关闭 zram/zswap，开启 memcomp）
         run: |
-          set -u
+          set +e
           D=arch/arm64/configs/gki_defconfig
           cp "$D" /tmp/pt/gki_defconfig.orig
           sed -i -E '/^CONFIG_ZRAM(=|_)/d; /^# CONFIG_ZRAM/d; /^CONFIG_ZSWAP/d; /^# CONFIG_ZSWAP/d; /^CONFIG_ZSMALLOC/d; /^# CONFIG_ZSMALLOC/d; /^CONFIG_MEMCOMP/d; /^# CONFIG_MEMCOMP/d' "$D"
@@ -90,14 +108,14 @@ jobs:
       - name: 汇总诊断
         if: always()
         run: |
-          set -u
+          set +e
           mkdir -p /tmp/out
-          cat /tmp/pt/status.txt > /tmp/out/status.txt 2>/dev/null || true
-          find . -name '*.rej' -size +0 > /tmp/out/rej-list.txt 2>/dev/null || true
-          find . -name '*.rej' -size +0 -exec sh -c 'echo "### $1"; sed -n "1,60p" "$1"' _ {} \; > /tmp/out/rejects.txt 2>/dev/null || true
-          cp /tmp/pt/e_* /tmp/out/ 2>/dev/null || true
-          wc -l /tmp/out/rejects.txt 2>/dev/null || true
-          git log --oneline -25 > /tmp/out/log.txt
+          cat /tmp/pt/status.txt > /tmp/out/status.txt 2>/dev/null
+          find . -name '*.rej' -size +0 > /tmp/out/rej-list.txt 2>/dev/null
+          find . -name '*.rej' -size +0 -exec sh -c 'echo "### $1"; sed -n "1,60p" "$1"' _ {} \; > /tmp/out/rejects.txt 2>/dev/null
+          cp /tmp/pt/e_* /tmp/pt/p_* /tmp/pt/r_* /tmp/out/ 2>/dev/null
+          wc -l /tmp/out/rejects.txt 2>/dev/null
+          git log --oneline -30 > /tmp/out/log.txt
           git status --short | head -50
 
       - name: 上传诊断
@@ -110,5 +128,5 @@ jobs:
       - name: 推送分支
         if: always() && inputs.push_branch
         run: |
-          set -u
+          set +e
           git push --force origin "HEAD:refs/heads/${{ inputs.target_branch }}" && echo "pushed ${{ inputs.target_branch }}" || echo "PUSH_FAILED"
