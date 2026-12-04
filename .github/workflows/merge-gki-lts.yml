@@ -191,6 +191,11 @@ jobs:
           #     it, so the header and its implementation must stay on the vendor side
           #     together with fs/f2fs.
           git checkout "$BASE" -- include/linux/fsverity.h fs/verity
+          # 3c) fs/erofs is all-or-nothing too. 6.6.1xx rewrote the decompression
+          #     path (vm_map_ram based z_erofs_lz4_decompress); keeping a merged
+          #     zdata.c next to newer siblings faults in __vmap_pages_range_noflush
+          #     while the system is reading compressed apps off the system image.
+          git checkout "$BASE" -- fs/erofs include/trace/events/erofs.h
           # 2) include/trace/hooks/*.h: use the upstream header as the base and
           #    re-append hook declarations that only the vendor tree carries. The
           #    three-way merge otherwise keeps both copies (duplicate DECLARE_HOOK)
