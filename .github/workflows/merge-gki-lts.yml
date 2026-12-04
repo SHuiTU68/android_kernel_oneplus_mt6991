@@ -186,6 +186,11 @@ jobs:
           #    and FAULT_ALL, which only upstream's f2fs.h declares; mixing upstream
           #    sources with the vendor header breaks the build in both directions.
           git checkout "$BASE" -- fs/f2fs include/trace/events/f2fs.h
+          # 3b) fsverity is part of the f2fs contract: 6.6.157 removed
+          #     fsverity_prepare_setattr() upstream while the vendor f2fs still calls
+          #     it, so the header and its implementation must stay on the vendor side
+          #     together with fs/f2fs.
+          git checkout "$BASE" -- include/linux/fsverity.h fs/verity
           # 2) include/trace/hooks/*.h: use the upstream header as the base and
           #    re-append hook declarations that only the vendor tree carries. The
           #    three-way merge otherwise keeps both copies (duplicate DECLARE_HOOK)
