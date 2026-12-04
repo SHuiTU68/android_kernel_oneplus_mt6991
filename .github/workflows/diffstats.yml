@@ -1,0 +1,47 @@
+name: Diff stats
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: '基线分支'
+        required: true
+        default: 'oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra'
+      head_ref:
+        description: '目标分支'
+        required: true
+        default: 'lts-gki-6.6.156-v6'
+
+permissions:
+  contents: read
+
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 统计
+        run: |
+          set -e
+          git clone --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}.git" repo
+          cd repo
+          git fetch --filter=blob:none origin \
+            "+refs/heads/${{ inputs.base_ref }}:refs/remotes/o/base" \
+            "+refs/heads/${{ inputs.head_ref }}:refs/remotes/o/head"
+          A=refs/remotes/o/base
+          B=refs/remotes/o/head
+          echo "=== commits: $(git rev-list --count $A..$B)"
+          echo "=== merged stable versions:"
+          git log --format='%s' $A..$B | grep -o 'Merge 6\.6\.[0-9]*' | grep -o '6\.6\.[0-9]*' | sort -t. -k3 -n | tr '\n' ' '
+          echo
+          git diff --name-only $A $B > /tmp/files.txt
+          echo "=== changed files: $(wc -l < /tmp/files.txt)"
+          echo "=== 按一级目录："
+          awk -F/ '{print $1}' /tmp/files.txt | sort | uniq -c | sort -rn | head -20
+          echo "=== drivers 细分："
+          awk -F/ '$1=="drivers"{print $1"/"$2}' /tmp/files.txt | sort | uniq -c | sort -rn | head -20
+          echo "=== fs 细分："
+          awk -F/ '$1=="fs"{print $1"/"$2}' /tmp/files.txt | sort | uniq -c | sort -rn | head -15
+          echo "=== mm/net/kernel/include："
+          awk -F/ '$1=="mm"||$1=="net"||$1=="kernel"||$1=="include"{print $1}' /tmp/files.txt | sort | uniq -c | sort -rn | head -10
+          echo "=== 行数统计（会按需拉取 blob）："
+          timeout 900 git diff --shortstat $A $B || echo "shortstat timeout"
