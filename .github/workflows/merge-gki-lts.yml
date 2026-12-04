@@ -1,0 +1,208 @@
+name: Merge GKI LTS (stepwise)
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor_ref:
+        description: 'Vendor branch to use as the base (must exist in this repo)'
+        required: true
+        default: 'oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra'
+      new_branch:
+        description: 'New branch to create with the merged history'
+        required: true
+        default: 'lts-gki-6.6.156'
+      target_version:
+        description: 'Target version, e.g. 6.6.156'
+        required: true
+        default: '6.6.156'
+      start_sublevel:
+        description: 'First 6.6.x sublevel to merge (do not lower below the vendor base)'
+        required: true
+        default: '119'
+      push_branch:
+        description: 'Push the resulting branch (true/false)'
+        required: true
+        default: 'true'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-gki-lts
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout vendor tree
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Show runner capacity
+        run: |
+          df -h / /tmp || true
+          nproc
+          git --version
+
+      - name: Fetch Google android15-6.6-lts
+        env:
+          TARGET: ${{ inputs.target_version }}
+        run: |
+          set -euo pipefail
+          git config user.name  "dsh-merge-bot"
+          git config user.email "dsh-merge-bot@users.noreply.github.com"
+          git remote add gki https://kernel.googlesource.com/kernel/common
+          echo "fetching google android15-6.6-lts (full, this takes a while)"
+          git fetch --no-tags --progress gki "android15-6.6-lts:refs/remotes/gki/android15-6.6-lts"
+          git log --oneline -5 refs/remotes/gki/android15-6.6-lts
+          grep -m1 '^SUBLEVEL' <(git show refs/remotes/gki/android15-6.6-lts:Makefile) || true
+
+      - name: Stepwise merge
+        id: stepwise
+        env:
+          VENDOR_REF: ${{ inputs.vendor_ref }}
+          NEW_BRANCH: ${{ inputs.new_branch }}
+          TARGET: ${{ inputs.target_version }}
+          START: ${{ inputs.start_sublevel }}
+        run: |
+          set -euo pipefail
+          REPORT="$GITHUB_WORKSPACE/merge-report.txt"
+          : > "$REPORT"
+
+          target_n="${TARGET##*.}"
+          echo "target=$TARGET start=$START vendor=$VENDOR_REF" | tee -a "$REPORT"
+
+          git checkout -B work "origin/$VENDOR_REF"
+          BASE=$(git rev-parse HEAD)
+          echo "BASE=$BASE  $(git log -1 --oneline)" | tee -a "$REPORT"
+
+          declare -A TREES
+          MISSING=""
+
+          resolve_conflicts() {
+            local n="$1" f side
+            local count=0
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              case "$f" in
+                vendor/*|techpack/*|drivers/gpu/arm/*|drivers/misc/mediatek/*|sound/soc/mediatek/*|drivers/iio/*|drivers/input/touchscreen/*|drivers/ufs/*|drivers/mmc/host/*|drivers/clk/mediatek/*|drivers/phy/mediatek/*|drivers/soc/mediatek/*|drivers/spmi/*|drivers/mailbox/*|drivers/rpmsg/*|drivers/remoteproc/*|drivers/dma/*|drivers/power/supply/*|drivers/usb/*|drivers/watchdog/*|drivers/thermal/*|drivers/devfreq/*|include/linux/soc/mediatek/*|drivers/gpu/drm/mediatek/*)
+                  side=ours ;;
+                *)
+                  side=theirs ;;
+              esac
+              if [ "$side" = ours ]; then
+                if ! git checkout -q --ours -- "$f" 2>/dev/null; then
+                  git rm -q -f --cached --ignore-unmatch -- "$f" >/dev/null 2>&1 || true
+                  rm -f -- "$f"
+                fi
+              else
+                if ! git checkout -q --theirs -- "$f" 2>/dev/null; then
+                  git rm -q -f --cached --ignore-unmatch -- "$f" >/dev/null 2>&1 || true
+                  rm -f -- "$f"
+                fi
+              fi
+              git add --all -- "$f" >/dev/null 2>&1 || true
+              echo "  conflict $side: $f" >> "$REPORT"
+              count=$((count+1))
+            done < <(git diff --name-only --diff-filter=U)
+            return 0
+          }
+
+          for n in $(seq "$START" "$target_n"); do
+            sha=$(git log --format=%H -1 --grep="^Merge 6\.6\.$n into android15-6\.6-lts" refs/remotes/gki/android15-6.6-lts || true)
+            if [ -z "$sha" ]; then
+              echo "MISS 6.6.$n (no google merge commit found)" | tee -a "$REPORT"
+              MISSING="$MISSING $n"
+              continue
+            fi
+            if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+              echo "SKIP 6.6.$n (already ancestor)" | tee -a "$REPORT"
+              TREES[$n]=$(git rev-parse "HEAD^{tree}")
+              continue
+            fi
+
+            set +e
+            git merge --no-ff --no-commit --no-edit "$sha" > "/tmp/merge-$n.log" 2>&1
+            rc=$?
+            set -e
+            conflicts=$(git diff --name-only --diff-filter=U | wc -l)
+
+            echo "---- 6.6.$n rc=$rc conflicts=$conflicts $(git log -1 --format='%h %s' "$sha")" | tee -a "$REPORT"
+
+            if [ "$rc" -ne 0 ] && [ "$conflicts" -eq 0 ]; then
+              echo "FAIL 6.6.$n: merge failed with no conflict entries; aborting" | tee -a "$REPORT"
+              tail -30 "/tmp/merge-$n.log" | tee -a "$REPORT"
+              git merge --abort || true
+              echo "failed_at=6.6.$n" >> "$REPORT"
+              break
+            fi
+
+            if [ "$conflicts" -gt 0 ]; then
+              resolve_conflicts "$n"
+            fi
+
+            if [ -f .git/MERGE_HEAD ]; then
+              git commit --no-verify -q -m "Merge 6.6.$n (android15-6.6-lts) into ${VENDOR_REF##*/}" \
+                -m "Stepwise GKI-LTS merge. Auto-resolved $conflicts conflicted path(s) using the vendor-vs-upstream path policy." || {
+                  echo "COMMIT-FAIL 6.6.$n" | tee -a "$REPORT"; break; }
+            fi
+            TREES[$n]=$(git rev-parse "HEAD^{tree}")
+            echo "OK 6.6.$n tree=${TREES[$n]}" | tee -a "$REPORT"
+          done
+
+          if [ -n "$MISSING" ]; then
+            echo "missing_versions:$MISSING" | tee -a "$REPORT"
+            echo "::warning::Some versions had no merge commit: $MISSING"
+          fi
+
+          # Rebuild the branch as a clean linear chain of squashed merge commits so the
+          # enormous Google ancestry is never pushed. Each step keeps its own commit so
+          # the ABI gate can later bisect per version.
+          prev="$BASE"
+          first_n=""
+          for n in $(seq "$START" "$target_n"); do
+            t="${TREES[$n]:-}"
+            [ -z "$t" ] && continue
+            prev=$(git commit-tree "$t" -p "$prev" -m "Merge 6.6.$n (Google android15-6.6-lts) into ${VENDOR_REF##*/}")
+            [ -z "$first_n" ] && first_n="$n"
+            echo "chain 6.6.$n -> $prev" >> "$REPORT"
+          done
+
+          if [ -z "$prev" ] || [ "$prev" = "$BASE" ]; then
+            echo "NO-COMMITS: nothing merged" | tee -a "$REPORT"
+            exit 1
+          fi
+
+          echo "final_commit=$prev" | tee -a "$REPORT"
+          git reset --hard "$prev"
+          git log --oneline -8 | tee -a "$REPORT"
+
+          echo "sublevel=$(git show HEAD:Makefile | sed -n 's/^SUBLEVEL = //p')" | tee -a "$REPORT"
+          echo "version=$(git show HEAD:Makefile | sed -n 's/^VERSION = //p;' | head -1)" >> "$REPORT"
+
+          {
+            echo "### merge summary"
+            grep -E '^(target=|BASE=|----|OK |MISS |FAIL|SKIP|missing_|failed_at=|final_commit=|sublevel=)' "$REPORT" | tail -80
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push branch
+        if: ${{ inputs.push_branch == 'true' && steps.stepwise.outcome == 'success' }}
+        env:
+          NEW_BRANCH: ${{ inputs.new_branch }}
+        run: |
+          set -euo pipefail
+          git count-objects -vH
+          git push --force origin "HEAD:refs/heads/$NEW_BRANCH"
+          echo "pushed $NEW_BRANCH"
+
+      - name: Upload merge report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-report
+          path: merge-report.txt
+          if-no-files-found: warn
