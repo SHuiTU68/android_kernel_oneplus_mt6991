@@ -1,0 +1,165 @@
+target=6.6.156 start=119 vendor=oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra
+BASE=86f271c9105820af16e4b23a7b686b36cc3bee5b  86f271c91058 zram/zstd: 移植 LTS 分支的 zsmalloc/zram 跟进配置
+---- 6.6.119 rc=1 conflicts=48 39223aab2400 Merge 6.6.119 into android15-6.6-lts
+  conflict theirs: Documentation/ABI/testing/sysfs-fs-f2fs
+  conflict theirs: Makefile
+  conflict theirs: android/abi_gki_aarch64.stg
+  conflict theirs: android/abi_gki_aarch64.stg.allowed_breaks
+  conflict theirs: android/abi_gki_aarch64_honor
+  conflict theirs: android/abi_gki_aarch64_pixel
+  conflict theirs: android/abi_gki_aarch64_pixel_watch
+  conflict theirs: android/abi_gki_aarch64_sunxi
+  conflict ours: arch/arm64/configs/gki_defconfig
+  conflict theirs: arch/mips/mm/tlb-r4k.c
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: drivers/dma-buf/dma-buf.c
+  conflict theirs: drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+  conflict ours: drivers/mailbox/pcc.c
+  conflict ours: drivers/net/can/rcar/rcar_canfd.c
+  conflict ours: drivers/net/ethernet/mellanox/mlx5/core/en_dcbnl.c
+  conflict ours: drivers/thunderbolt/nhi.c
+  conflict ours: drivers/usb/dwc3/dwc3-pci.c
+  conflict ours: drivers/usb/gadget/udc/core.c
+  conflict ours: drivers/usb/host/xhci.c
+  conflict ours: drivers/usb/renesas_usbhs/common.c
+  conflict ours: drivers/usb/storage/unusual_devs.h
+  conflict ours: fs/erofs/zdata.c
+  conflict ours: fs/f2fs/checkpoint.c
+  conflict ours: fs/f2fs/compress.c
+  conflict ours: fs/f2fs/data.c
+  conflict ours: fs/f2fs/f2fs.h
+  conflict ours: fs/f2fs/file.c
+  conflict ours: fs/f2fs/inode.c
+  conflict ours: fs/f2fs/super.c
+  conflict ours: fs/f2fs/sysfs.c
+  conflict ours: fs/file.c
+  conflict ours: fs/smb/server/smb2pdu.c
+  conflict ours: include/linux/dma-buf.h
+  conflict ours: include/linux/sched.h
+  conflict ours: include/trace/hooks/fs.h
+  conflict ours: include/trace/hooks/mm.h
+  conflict ours: include/trace/hooks/sched.h
+  conflict ours: include/uapi/linux/f2fs.h
+  conflict ours: kernel/bpf/dmabuf_iter.c
+  conflict ours: kernel/fork.c
+  conflict ours: kernel/power/suspend.c
+  conflict ours: kernel/sched/core.c
+  conflict ours: kernel/sched/vendor_hooks.c
+  conflict ours: mm/mmap.c
+  conflict ours: mm/swap.c
+  conflict ours: net/mptcp/protocol.c
+  conflict theirs: tools/testing/selftests/bpf/prog_tests/dmabuf_iter.c
+OK 6.6.119 tree=fd8470ec41b398914aa9b02bedb5b0ac5c91c887
+---- 6.6.120 rc=1 conflicts=4 38efba8aaee8 Merge 6.6.120 into android15-6.6-lts
+  conflict theirs: android/abi_gki_aarch64_xiaomi
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: fs/f2fs/data.c
+  conflict ours: net/mptcp/protocol.c
+OK 6.6.120 tree=c954a2cfb557eecc4f3d3b510e15db2df996a899
+---- 6.6.121 rc=0 conflicts=0 13ae8cea363c Merge 6.6.121 into android15-6.6-lts
+OK 6.6.121 tree=355780a8c6bc5fd866e196fc5ae6da46ad6aed9a
+---- 6.6.122 rc=1 conflicts=4 03a05e74cbf1 Merge 6.6.122 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: fs/f2fs/data.c
+  conflict ours: fs/f2fs/f2fs.h
+  conflict ours: fs/f2fs/super.c
+OK 6.6.122 tree=9582de85abae7cf625a5f72a697ce6c43baf21a1
+---- 6.6.123 rc=0 conflicts=0 7fa75b471f4a Merge 6.6.123 into android15-6.6-lts
+OK 6.6.123 tree=b7033e34d927684517fad08e0381b3d8d7206b66
+---- 6.6.124 rc=1 conflicts=6 b1c71bfcff76 Merge 6.6.124 into android15-6.6-lts
+  conflict ours: fs/f2fs/f2fs.h
+  conflict ours: fs/f2fs/inode.c
+  conflict ours: fs/f2fs/lock.c
+  conflict ours: fs/f2fs/super.c
+  conflict ours: fs/f2fs/sysfs.c
+  conflict ours: include/trace/events/f2fs.h
+OK 6.6.124 tree=74d51845830b0b14189bb7f700cb5588b03c5bc3
+---- 6.6.125 rc=0 conflicts=0 dc1b9555eade Merge 6.6.125 into android15-6.6-lts
+OK 6.6.125 tree=48ebc30680c901f115355522f6a2ad77c2c70d4e
+---- 6.6.126 rc=0 conflicts=0 aec41bff4204 Merge 6.6.126 into android15-6.6-lts
+OK 6.6.126 tree=e07ae46f00cf1657633e4cefb13e4ee35d002937
+---- 6.6.127 rc=1 conflicts=4 db20044dc893 Merge 6.6.127 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: fs/f2fs/data.c
+  conflict ours: fs/f2fs/sysfs.c
+  conflict ours: include/trace/events/f2fs.h
+OK 6.6.127 tree=67d0ae5cb7b3dc497f91fe3739b7cc8eeff77617
+---- 6.6.128 rc=0 conflicts=0 256adfa241bb Merge 6.6.128 into android15-6.6-lts
+OK 6.6.128 tree=8ff510e4a66e1f888e854cb6795bdf89c9c3534c
+---- 6.6.129 rc=0 conflicts=0 54dacb3cc3d4 Merge 6.6.129 into android15-6.6-lts
+OK 6.6.129 tree=2b12a86acb80a02f9837bbec29b9d8d7fcb3f972
+---- 6.6.130 rc=1 conflicts=8 ec07f465502e Merge 6.6.130 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: drivers/usb/dwc3/dwc3-pci.c
+  conflict ours: drivers/usb/renesas_usbhs/common.c
+  conflict ours: fs/f2fs/f2fs.h
+  conflict ours: fs/f2fs/super.c
+  conflict ours: include/trace/hooks/blk.h
+  conflict ours: include/trace/hooks/mm.h
+  conflict ours: kernel/sched/sched.h
+OK 6.6.130 tree=7064850bd9b2fcada9cb91ed5c7f8b57f7fc08de
+---- 6.6.131 rc=0 conflicts=0 4d39e7e2e9c7 Merge 6.6.131 into android15-6.6-lts
+OK 6.6.131 tree=60e0b915ee01e7b1310f6c2f111293de24ca028c
+---- 6.6.132 rc=0 conflicts=0 b465a75fa4ae Merge 6.6.132 into android15-6.6-lts
+OK 6.6.132 tree=7f567f37c9ae1883c2e0aa6506a69117c13d5dfd
+---- 6.6.133 rc=0 conflicts=0 da1e270dc883 Merge 6.6.133 into android15-6.6-lts
+OK 6.6.133 tree=d4889947151567da59925097fb1d9ac486c5ad59
+---- 6.6.134 rc=0 conflicts=0 f81f0f5ff82c Merge 6.6.134 into android15-6.6-lts
+OK 6.6.134 tree=984b89039d8e18d24e04bb5402fc181af1a3e5d0
+---- 6.6.135 rc=0 conflicts=0 2680d1bb8bea Merge 6.6.135 into android15-6.6-lts
+OK 6.6.135 tree=034ca339cc30332e79947906c8c650e20f3f5c38
+---- 6.6.136 rc=0 conflicts=0 a6d85936cd18 Merge 6.6.136 into android15-6.6-lts
+OK 6.6.136 tree=007c2ea26be43b761de04aa5dda75792c7b34ebf
+---- 6.6.137 rc=0 conflicts=0 dd8bbe91b459 Merge 6.6.137 into android15-6.6-lts
+OK 6.6.137 tree=21d0fb51f6b660f7d7fa0f440cc987f49964b0aa
+---- 6.6.138 rc=0 conflicts=0 4087b5492a8f Merge 6.6.138 into android15-6.6-lts
+OK 6.6.138 tree=8ce7ed3bf8191f336835ada6e8fc5ce6cbfd37d5
+---- 6.6.139 rc=0 conflicts=0 f308624f7571 Merge 6.6.139 into android15-6.6-lts
+OK 6.6.139 tree=d8e93e93c49edf10f5c7e357ca2c7b888fe43f0a
+---- 6.6.140 rc=1 conflicts=5 480e68409c85 Merge 6.6.140 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: drivers/leds/led-class.c
+  conflict ours: fs/f2fs/data.c
+  conflict ours: include/linux/sched.h
+  conflict ours: include/trace/hooks/mm.h
+OK 6.6.140 tree=ee657db9b4a418393033f729df7ddfbb42ab2fcd
+---- 6.6.141 rc=1 conflicts=1 d008b5fef9e4 Merge 6.6.141 into android15-6.6-lts
+  conflict ours: fs/f2fs/f2fs.h
+OK 6.6.141 tree=f3aa8292f3eb38ec715c019656e5fa29fd11fd28
+---- 6.6.142 rc=0 conflicts=0 3751fa1c76a4 Merge 6.6.142 into android15-6.6-lts
+OK 6.6.142 tree=2130545ccb743ef4b2baa3ce7fc2eefd3f83107a
+---- 6.6.143 rc=1 conflicts=3 6b0a6faf1233 Merge 6.6.143 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: include/trace/hooks/mm.h
+  conflict ours: net/mptcp/protocol.c
+OK 6.6.143 tree=fb872d5ecc9d4fc1704ed975a0fe98053d7aab30
+---- 6.6.144 rc=1 conflicts=1 712c2cd5cdc1 Merge 6.6.144 into android15-6.6-lts
+  conflict ours: include/trace/events/f2fs.h
+OK 6.6.144 tree=ef70e225305b1c91dad87688d7a5350c661afb1d
+---- 6.6.145 rc=1 conflicts=1 dc59a3dbbb17 Merge 6.6.145 into android15-6.6-lts
+  conflict ours: fs/f2fs/data.c
+OK 6.6.145 tree=671f684540fb9889822d4829f6848d0d2c3374b9
+---- 6.6.146 rc=0 conflicts=0 df5045928ede Merge 6.6.146 into android15-6.6-lts
+OK 6.6.146 tree=bad5d135f6672359155851f2f6a11e91d59566e7
+---- 6.6.147 rc=0 conflicts=0 8ceb9b015839 Merge 6.6.147 into android15-6.6-lts
+OK 6.6.147 tree=d6f0d450bf0dab4c6f8f8706853f1fb197443c14
+---- 6.6.148 rc=1 conflicts=2 7334c838c086 Merge 6.6.148 into android15-6.6-lts
+  conflict ours: drivers/android/vendor_hooks.c
+  conflict ours: fs/f2fs/sysfs.c
+OK 6.6.148 tree=ac60286c54f5e6076733665eb46862bc7b4100ca
+---- 6.6.149 rc=0 conflicts=0 f2e24d7057a1 Merge 6.6.149 into android15-6.6-lts
+OK 6.6.149 tree=f4093c1810215168628754567fb64427af5a8c75
+---- 6.6.150 rc=0 conflicts=0 7f8f2da1da10 Merge 6.6.150 into android15-6.6-lts
+OK 6.6.150 tree=ca6e236c40e03e2299f9e4d6260ab368b70edd6e
+---- 6.6.151 rc=0 conflicts=0 b6a9c078bf9d Merge 6.6.151 into android15-6.6-lts
+OK 6.6.151 tree=13f35d3dd405676d1f7d4e7f1f321f68db38fdb2
+---- 6.6.152 rc=0 conflicts=0 fe482983773e Merge 6.6.152 into android15-6.6-lts
+OK 6.6.152 tree=1f11c62d2fd8e5259fa36325971dee47d08c653b
+---- 6.6.153 rc=0 conflicts=0 80fc3e53421c Merge 6.6.153 into android15-6.6-lts
+OK 6.6.153 tree=b97a647f7dc63f59a8971d3821c6f1662bd31b19
+---- 6.6.154 rc=0 conflicts=0 9624f2a5788e Merge 6.6.154 into android15-6.6-lts
+OK 6.6.154 tree=831bc41ac462ce69d61a377068a011162cec34ce
+---- 6.6.155 rc=0 conflicts=0 3a301970ce0d Merge 6.6.155 into android15-6.6-lts
+OK 6.6.155 tree=3fdb7412db075da9514d1fac96a85b7440faa21a
+---- 6.6.156 rc=0 conflicts=0 4844dc1c1e70 Merge 6.6.156 into android15-6.6-lts
+OK 6.6.156 tree=84b568e8c324958d298c40fbe251f067deff7c4c

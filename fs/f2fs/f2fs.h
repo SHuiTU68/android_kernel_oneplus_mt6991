@@ -111,15 +111,6 @@ extern const char *f2fs_fault_name[FAULT_MAX];
 #define DEFAULT_FAILURE_RETRY_COUNT		1
 #endif
 
-enum {
-	REPORT_FAULT_NEED_FSCK,
-	REPORT_FAULT_STOP_CP,
-	REPORT_FAULT_MAX,
-};
-
-void f2fs_fault_report(struct super_block *sb, unsigned int err_code,
-			const char *func, unsigned int data);
-
 /*
  * For mount options
  */
@@ -239,7 +230,6 @@ struct f2fs_mount_info {
 	block_t unusable_cap;		/* Amount of space allowed to be
 					 * unusable when disabling checkpoint
 					 */
-	unsigned int resizable_tail_secno;	/* number of resizable tail sections */
 
 	/* For compression */
 	unsigned char compress_algorithm;	/* algorithm type */
@@ -706,12 +696,6 @@ enum extent_type {
 	NR_EXTENT_CACHES,
 };
 
-/*
- * Reserved value to mark invalid age extents, hence valid block range
- * from 0 to ULLONG_MAX-1
- */
-#define F2FS_EXTENT_AGE_INVALID	ULLONG_MAX
-
 struct extent_info {
 	unsigned int fofs;		/* start offset in a file */
 	unsigned int len;		/* length of the extent */
@@ -961,7 +945,6 @@ struct f2fs_inode_info {
 	unsigned char i_compress_level;		/* compress level (lz4hc,zstd) */
 	unsigned char i_compress_flag;		/* compress flag */
 	unsigned int i_cluster_size;		/* cluster size */
-	atomic_t writeback;			/* count # of writeback thread */
 
 	unsigned int atomic_write_cnt;
 	loff_t original_i_size;		/* original i_size before atomic write */
@@ -1863,8 +1846,6 @@ struct f2fs_sb_info {
 	struct f2fs_sm_info *sm_info;		/* segment manager */
 
 	/* for bio operations */
-	/* Largest write bio size completed in atomic context (atc). */
-	u32 max_atc_write_bio_size;
 	struct f2fs_bio_info *write_io[NR_PAGE_TYPE];	/* for write bios */
 	/* keep migration IO order for LFS mode */
 	struct f2fs_rwsem io_order_lock;
@@ -2050,8 +2031,7 @@ struct f2fs_sb_info {
 	unsigned int dirty_device;		/* for checkpoint data flush */
 	spinlock_t dev_lock;			/* protect dirty_device */
 	bool aligned_blksize;			/* all devices has the same logical blksize */
-	unsigned int first_seq_zone_segno;	/* first segno in sequential zone */
-	unsigned int pinned_area_max_secno;	/* upper bound section for pinned files */
+	unsigned int first_zoned_segno;		/* first zoned segno */
 
 	/* For write statistics */
 	u64 sectors_written_start;
@@ -2063,7 +2043,7 @@ struct f2fs_sb_info {
 	/* Precomputed FS UUID checksum for seeding other checksums */
 	__u32 s_chksum_seed;
 
-	struct workqueue_struct *wq;		/* bio completion workqueue */
+	struct workqueue_struct *post_read_wq;	/* post read workqueue */
 
 	/*
 	 * If we are in irq context, let's update error information into
@@ -2074,6 +2054,9 @@ struct f2fs_sb_info {
 	unsigned char stop_reason[MAX_STOP_REASON];	/* stop reason */
 	spinlock_t error_lock;			/* protect errors/stop_reason array */
 	bool error_dirty;			/* errors of sb is dirty */
+
+	struct kmem_cache *inline_xattr_slab;	/* inline xattr entry */
+	unsigned int inline_xattr_slab_size;	/* default inline xattr slab size */
 
 	/* For reclaimed segs statistics per each GC mode */
 	unsigned int gc_segment_mode;		/* GC state for reclaimed segments */
@@ -2386,17 +2369,10 @@ static inline bool is_sbi_flag_set(struct f2fs_sb_info *sbi, unsigned int type)
 	return test_bit(type, &sbi->s_flag);
 }
 
-static inline void __set_sbi_flag(struct f2fs_sb_info *sbi, unsigned int type)
+static inline void set_sbi_flag(struct f2fs_sb_info *sbi, unsigned int type)
 {
 	set_bit(type, &sbi->s_flag);
 }
-
-#define set_sbi_flag(sbi, type)				\
-do {							\
-	__set_sbi_flag(sbi, type);			\
-	if ((type) == SBI_NEED_FSCK)			\
-		f2fs_fault_report(sbi->sb, REPORT_FAULT_NEED_FSCK, __func__, __LINE__);	\
-} while (0)
 
 static inline void clear_sbi_flag(struct f2fs_sb_info *sbi, unsigned int type)
 {
@@ -4190,6 +4166,7 @@ void f2fs_quota_off_umount(struct super_block *sb);
 void f2fs_save_errors(struct f2fs_sb_info *sbi, unsigned char flag);
 void f2fs_handle_critical_error(struct f2fs_sb_info *sbi, unsigned char reason);
 void f2fs_handle_error(struct f2fs_sb_info *sbi, unsigned char error);
+void f2fs_handle_error_async(struct f2fs_sb_info *sbi, unsigned char error);
 int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
 int f2fs_sanity_check_ckpt(struct f2fs_sb_info *sbi);
@@ -4269,7 +4246,7 @@ bool f2fs_is_checkpointed_data(struct f2fs_sb_info *sbi, block_t blkaddr);
 int f2fs_start_discard_thread(struct f2fs_sb_info *sbi);
 void f2fs_drop_discard_cmd(struct f2fs_sb_info *sbi);
 void f2fs_stop_discard_thread(struct f2fs_sb_info *sbi);
-bool f2fs_issue_discard_timeout(struct f2fs_sb_info *sbi, bool need_check);
+bool f2fs_issue_discard_timeout(struct f2fs_sb_info *sbi);
 void f2fs_clear_prefree_segments(struct f2fs_sb_info *sbi,
 					struct cp_control *cpc);
 void f2fs_dirty_to_prefree(struct f2fs_sb_info *sbi);
@@ -4421,7 +4398,6 @@ void f2fs_submit_merged_write_cond(struct f2fs_sb_info *sbi,
 				nid_t ino, enum page_type type);
 void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
 					struct bio **bio, struct page *page);
-void f2fs_submit_all_merged_ipu_writes(struct f2fs_sb_info *sbi);
 void f2fs_flush_merged_writes(struct f2fs_sb_info *sbi);
 int f2fs_submit_page_bio(struct f2fs_io_info *fio);
 int f2fs_merge_page_bio(struct f2fs_io_info *fio);
@@ -4462,8 +4438,8 @@ bool f2fs_overwrite_io(struct inode *inode, loff_t pos, size_t len);
 void f2fs_clear_page_cache_dirty_tag(struct folio *folio);
 int f2fs_init_post_read_processing(void);
 void f2fs_destroy_post_read_processing(void);
-int f2fs_init_wq(struct f2fs_sb_info *sbi);
-void f2fs_destroy_wq(struct f2fs_sb_info *sbi);
+int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi);
+void f2fs_destroy_post_read_wq(struct f2fs_sb_info *sbi);
 extern const struct iomap_ops f2fs_iomap_ops;
 
 /*
@@ -4476,7 +4452,7 @@ int f2fs_gc(struct f2fs_sb_info *sbi, struct f2fs_gc_control *gc_control);
 void f2fs_build_gc_manager(struct f2fs_sb_info *sbi);
 int f2fs_gc_range(struct f2fs_sb_info *sbi,
 		unsigned int start_seg, unsigned int end_seg,
-		bool dry_run, unsigned int dry_run_sections, bool lock);
+		bool dry_run, unsigned int dry_run_sections);
 int f2fs_resize_fs(struct file *filp, __u64 block_count);
 int __init f2fs_create_garbage_collection_cache(void);
 void f2fs_destroy_garbage_collection_cache(void);
@@ -5066,7 +5042,7 @@ static inline bool f2fs_disable_compressed_file(struct inode *inode)
 		f2fs_up_write(&fi->i_sem);
 		return true;
 	}
-	if (f2fs_is_mmap_file(inode) || atomic_read(&fi->writeback) ||
+	if (f2fs_is_mmap_file(inode) ||
 		(S_ISREG(inode->i_mode) && F2FS_HAS_BLOCKS(inode))) {
 		f2fs_up_write(&fi->i_sem);
 		return false;
@@ -5122,16 +5098,12 @@ static inline bool f2fs_sb_has_dedup(struct f2fs_sb_info *sbi)
 F2FS_FEATURE_FUNCS(device_alias, DEVICE_ALIAS);
 
 #ifdef CONFIG_BLK_DEV_ZONED
-static inline bool f2fs_zone_is_seq(struct f2fs_sb_info *sbi, int devi,
-							unsigned int zone)
-{
-	return test_bit(zone, FDEV(devi).blkz_seq);
-}
-
 static inline bool f2fs_blkz_is_seq(struct f2fs_sb_info *sbi, int devi,
-								block_t blkaddr)
+				    block_t blkaddr)
 {
-	return f2fs_zone_is_seq(sbi, devi, blkaddr / sbi->blocks_per_blkz);
+	unsigned int zno = blkaddr / sbi->blocks_per_blkz;
+
+	return test_bit(zno, FDEV(devi).blkz_seq);
 }
 #endif
 
@@ -5203,31 +5175,15 @@ static inline bool f2fs_lfs_mode(struct f2fs_sb_info *sbi)
 	return F2FS_OPTION(sbi).fs_mode == FS_MODE_LFS;
 }
 
-static inline bool f2fs_is_sequential_zone_area(struct f2fs_sb_info *sbi,
+static inline bool f2fs_valid_pinned_area(struct f2fs_sb_info *sbi,
 					  block_t blkaddr)
 {
 	if (f2fs_sb_has_blkzoned(sbi)) {
-#ifdef CONFIG_BLK_DEV_ZONED
 		int devi = f2fs_target_device_index(sbi, blkaddr);
 
-		if (!bdev_is_zoned(FDEV(devi).bdev))
-			return false;
-
-		if (f2fs_is_multi_device(sbi)) {
-			if (blkaddr < FDEV(devi).start_blk ||
-				blkaddr > FDEV(devi).end_blk) {
-				f2fs_err(sbi, "Invalid block %x", blkaddr);
-				return false;
-			}
-			blkaddr -= FDEV(devi).start_blk;
-		}
-
-		return f2fs_blkz_is_seq(sbi, devi, blkaddr);
-#else
-		return false;
-#endif
+		return !bdev_is_zoned(FDEV(devi).bdev);
 	}
-	return false;
+	return true;
 }
 
 static inline bool f2fs_low_mem_mode(struct f2fs_sb_info *sbi)

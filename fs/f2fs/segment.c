@@ -431,7 +431,7 @@ void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 	if (need && excess_cached_nats(sbi))
 		f2fs_balance_fs_bg(sbi, false);
 
-	if (unlikely(is_sbi_flag_set(sbi, SBI_CP_DISABLED)))
+	if (!f2fs_is_checkpoint_ready(sbi))
 		return;
 
 	/*
@@ -440,13 +440,6 @@ void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 	 */
 	if (has_enough_free_secs(sbi, 0, 0))
 		return;
-
-	/*
-	 * Submit all cached OPU/IPU DATA bios before triggering
-	 * foreground GC to avoid potential deadlocks.
-	 */
-	f2fs_submit_merged_write(sbi, DATA);
-	f2fs_submit_all_merged_ipu_writes(sbi);
 
 	if (test_opt(sbi, GC_MERGE) && sbi->gc_thread &&
 				sbi->gc_thread->f2fs_gc_task) {
@@ -1910,7 +1903,7 @@ void f2fs_stop_discard_thread(struct f2fs_sb_info *sbi)
  *
  * Return true if issued all discard cmd or no discard cmd need issue, otherwise return false.
  */
-bool f2fs_issue_discard_timeout(struct f2fs_sb_info *sbi, bool need_check)
+bool f2fs_issue_discard_timeout(struct f2fs_sb_info *sbi)
 {
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	struct discard_policy dpolicy;
@@ -1927,7 +1920,7 @@ bool f2fs_issue_discard_timeout(struct f2fs_sb_info *sbi, bool need_check)
 	/* just to make sure there is no pending discard commands */
 	__wait_all_discard_cmd(sbi, NULL);
 
-	f2fs_bug_on(sbi, need_check && atomic_read(&dcc->discard_cmd_cnt));
+	f2fs_bug_on(sbi, atomic_read(&dcc->discard_cmd_cnt));
 	return !dropped;
 }
 
@@ -2115,9 +2108,7 @@ static bool add_discard_addrs(struct f2fs_sb_info *sbi, struct cp_control *cpc,
 		return false;
 
 	if (!force) {
-		if (!f2fs_realtime_discard_enable(sbi) ||
-			(!se->valid_blocks &&
-				!IS_CURSEG(sbi, cpc->trim_start)) ||
+		if (!f2fs_realtime_discard_enable(sbi) || !se->valid_blocks ||
 			SM_I(sbi)->dcc_info->nr_discards >=
 				SM_I(sbi)->dcc_info->max_discards)
 			return false;
@@ -2392,7 +2383,7 @@ static void destroy_discard_cmd_control(struct f2fs_sb_info *sbi)
 	 * Recovery can cache discard commands, so in error path of
 	 * fill_super(), it needs to give a chance to handle them.
 	 */
-	f2fs_issue_discard_timeout(sbi, true);
+	f2fs_issue_discard_timeout(sbi);
 
 	kfree(dcc);
 	SM_I(sbi)->dcc_info = NULL;
@@ -2769,7 +2760,6 @@ static int get_new_segment(struct f2fs_sb_info *sbi,
 	unsigned int total_zones = MAIN_SECS(sbi) / sbi->secs_per_zone;
 	unsigned int hint = GET_SEC_FROM_SEG(sbi, *newseg);
 	unsigned int old_zoneno = GET_ZONE_FROM_SEG(sbi, *newseg);
-	unsigned int max_secno = MAIN_SECS(sbi);
 	bool init = true;
 	int i;
 	int ret = 0;
@@ -2795,45 +2785,39 @@ static int get_new_segment(struct f2fs_sb_info *sbi,
 	 */
 	if (f2fs_sb_has_blkzoned(sbi)) {
 		/* Prioritize writing to conventional zones */
-		if (sbi->blkzone_alloc_policy == BLKZONE_ALLOC_PRIOR_CONV)
+		if (sbi->blkzone_alloc_policy == BLKZONE_ALLOC_PRIOR_CONV || pinning)
 			segno = 0;
 		else
-			segno = max(sbi->first_seq_zone_segno, *newseg);
+			segno = max(sbi->first_zoned_segno, *newseg);
 		hint = GET_SEC_FROM_SEG(sbi, segno);
 	}
 #endif
 
-	if (pinning) {
-		max_secno = min(sbi->pinned_area_max_secno, MAIN_SECS(sbi));
-		hint = 0;
-	}
-
 find_other_zone:
-	secno = find_next_zero_bit(free_i->free_secmap, max_secno, hint);
+	secno = find_next_zero_bit(free_i->free_secmap, MAIN_SECS(sbi), hint);
 
 #ifdef CONFIG_BLK_DEV_ZONED
-	if (secno >= max_secno && f2fs_sb_has_blkzoned(sbi)) {
+	if (secno >= MAIN_SECS(sbi) && f2fs_sb_has_blkzoned(sbi)) {
 		/* Write only to sequential zones */
 		if (sbi->blkzone_alloc_policy == BLKZONE_ALLOC_ONLY_SEQ) {
-			hint = GET_SEC_FROM_SEG(sbi, sbi->first_seq_zone_segno);
-			secno = find_next_zero_bit(free_i->free_secmap, max_secno, hint);
+			hint = GET_SEC_FROM_SEG(sbi, sbi->first_zoned_segno);
+			secno = find_next_zero_bit(free_i->free_secmap, MAIN_SECS(sbi), hint);
 		} else
 			secno = find_first_zero_bit(free_i->free_secmap,
-								max_secno);
-		if (secno >= max_secno) {
-			ret = (pinning && has_unpinned_area(sbi)) ?
-					-EAGAIN : -ENOSPC;
-			f2fs_bug_on(sbi, !pinning);
+								MAIN_SECS(sbi));
+		if (secno >= MAIN_SECS(sbi)) {
+			ret = -ENOSPC;
+			f2fs_bug_on(sbi, 1);
 			goto out_unlock;
 		}
 	}
 #endif
 
-	if (secno >= max_secno) {
-		secno = find_first_zero_bit(free_i->free_secmap, max_secno);
-		if (secno >= max_secno) {
-			ret = (pinning && has_unpinned_area(sbi)) ?
-					-EAGAIN : -ENOSPC;
+	if (secno >= MAIN_SECS(sbi)) {
+		secno = find_first_zero_bit(free_i->free_secmap,
+							MAIN_SECS(sbi));
+		if (secno >= MAIN_SECS(sbi)) {
+			ret = -ENOSPC;
 			f2fs_bug_on(sbi, !pinning);
 			goto out_unlock;
 		}
@@ -2865,6 +2849,12 @@ got_it:
 	/* set it as dirty segment in free segmap */
 	f2fs_bug_on(sbi, test_bit(segno, free_i->free_segmap));
 
+	/* no free section in conventional zone */
+	if (new_sec && pinning &&
+		!f2fs_valid_pinned_area(sbi, START_BLOCK(sbi, segno))) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
 	__set_inuse(sbi, segno);
 	*newseg = segno;
 out_unlock:
@@ -3331,17 +3321,15 @@ retry:
 	err = f2fs_allocate_new_section(sbi, CURSEG_COLD_DATA_PINNED, false);
 	f2fs_unlock_op(sbi, &lc);
 
-	if (has_unpinned_area(sbi) && err == -EAGAIN && gc_required) {
-		err = f2fs_gc_range(sbi, 0,
-				sbi->pinned_area_max_secno * SEGS_PER_SEC(sbi) - 1,
-				true, ZONED_PIN_SEC_REQUIRED_COUNT, true);
-		if (err)
-			return err;
-		err = f2fs_sync_fs(sbi->sb, 1);
-		if (!err) {
-			gc_required = false;
+	if (f2fs_sb_has_blkzoned(sbi) && err == -EAGAIN && gc_required) {
+		f2fs_down_write_trace(&sbi->gc_lock, &lc);
+		err = f2fs_gc_range(sbi, 0, GET_SEGNO(sbi, FDEV(0).end_blk),
+				true, ZONED_PIN_SEC_REQUIRED_COUNT);
+		f2fs_up_write_trace(&sbi->gc_lock, &lc);
+
+		gc_required = false;
+		if (!err)
 			goto retry;
-		}
 	}
 
 	return err;
@@ -3842,13 +3830,8 @@ skip_new_segment:
 	locate_dirty_segment(sbi, GET_SEGNO(sbi, old_blkaddr));
 	locate_dirty_segment(sbi, GET_SEGNO(sbi, *new_blkaddr));
 
-	if (IS_DATASEG(curseg->seg_type)) {
-		unsigned long long new_val;
-
-		new_val = atomic64_inc_return(&sbi->allocated_data_blocks);
-		if (unlikely(new_val == ULLONG_MAX))
-			atomic64_set(&sbi->allocated_data_blocks, 0);
-	}
+	if (IS_DATASEG(curseg->seg_type))
+		atomic64_inc(&sbi->allocated_data_blocks);
 
 	up_write(&sit_i->sentry_lock);
 
@@ -4649,7 +4632,7 @@ void f2fs_flush_sit_entries(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	down_write(&sit_i->sentry_lock);
 
-	if (!sit_i->dirty_sentries && to_journal)
+	if (!sit_i->dirty_sentries)
 		goto out;
 
 	/*
