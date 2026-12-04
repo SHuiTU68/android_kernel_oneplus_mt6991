@@ -1,0 +1,84 @@
+name: Merge refs
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: '目标分支（ours，检出后合并 head 进来）'
+        required: true
+        default: 'oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra'
+      head_ref:
+        description: '要合入的分支（theirs）'
+        required: true
+        default: 'memcomp-port'
+      target_branch:
+        description: '结果分支名'
+        required: true
+        default: 'memcomp-6.6-v2'
+      fix_defconfig:
+        description: '合并后修正 gki_defconfig（开 MEMCOMP、关 ZRAM）'
+        type: boolean
+        default: true
+      push_branch:
+        description: '是否推送'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-refs
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出目标分支（全历史，merge 需要 merge-base）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.base_ref }}
+
+      - name: 合并
+        run: |
+          set -e
+          git config user.name  "memcomp-bot"
+          git config user.email "memcomp-bot@users.noreply.github.com"
+          git fetch --no-tags origin "+refs/heads/${{ inputs.head_ref }}:refs/remotes/origin/theirs"
+          git checkout -B "${{ inputs.target_branch }}"
+          if git merge --no-ff --no-edit -m "merge: ${{ inputs.head_ref }} → ${{ inputs.base_ref }}" refs/remotes/origin/theirs; then
+            echo "MERGE_CLEAN"
+          else
+            echo "MERGE_CONFLICT"
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+            cat /tmp/conflicts.txt
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              git checkout --theirs -- "$f" 2>/dev/null || git rm -q -f -- "$f"
+              git add -- "$f"
+            done < /tmp/conflicts.txt
+            git commit -q -m "merge: ${{ inputs.head_ref }} → ${{ inputs.base_ref }}（冲突按 theirs 解决）"
+          fi
+
+      - name: 修正 gki_defconfig
+        if: ${{ inputs.fix_defconfig }}
+        run: |
+          set -e
+          F=arch/arm64/configs/gki_defconfig
+          sed -i -E '/^CONFIG_ZRAM(=|_)/d; /^# CONFIG_ZRAM is not set$/d; /^CONFIG_ZSMALLOC(=|_)/d; /^# CONFIG_ZSMALLOC is not set$/d; /^CONFIG_ZSWAP(=|_)/d; /^# CONFIG_ZSWAP is not set$/d' "$F"
+          grep -q '^CONFIG_SWAP=y$' "$F" || echo 'CONFIG_SWAP=y' >> "$F"
+          echo '# CONFIG_ZRAM is not set' >> "$F"
+          echo '# CONFIG_ZSWAP is not set' >> "$F"
+          echo 'CONFIG_MEMCOMP=y' >> "$F"
+          echo 'CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"' >> "$F"
+          tail -8 "$F"
+          git add "$F"
+          git commit -q -m "config: 启用 MEMCOMP，关闭 ZRAM/ZSWAP" || echo "NO_CHANGE"
+
+      - name: 推送
+        if: ${{ inputs.push_branch }}
+        run: |
+          git push --force origin "HEAD:refs/heads/${{ inputs.target_branch }}"
+          echo "pushed ${{ inputs.target_branch }}"
