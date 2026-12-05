@@ -178,10 +178,11 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	/*
 	 * Oplus 的 init.oplus.nandswap.sh 在 post-fs-data 阶段检查
 	 * /proc/meminfo 的 Ezr 字段，找不到就会把 lru_gen/enabled 写 0。
-	 * memcomp 接班 zram 后该字段消失，补一个零值字段保住 MGLRU。
+	 * memcomp 接班 zram 后该字段消失，这里输出当前压缩负载保住 MGLRU。
 	 */
 	if (IS_ENABLED(CONFIG_LRU_GEN) && memcomp_available())
-		seq_puts(m, "Ezr: 0 kB (fake for Oplus MGLRU boot check)\n");
+		seq_printf(m, "Ezr: %llu kB\n",
+			   (unsigned long long)(memcomp_payload_bytes() >> 10));
 #endif
 
 	return 0;

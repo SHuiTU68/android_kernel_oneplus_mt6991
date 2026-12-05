@@ -1527,6 +1527,14 @@ static u64 memcomp_pool_total_size(void)
 	return total;
 }
 
+u64 memcomp_payload_bytes(void)
+{
+	if (!memcomp_is_enabled())
+		return 0;
+
+	return (u64)atomic64_read(&memcomp_compressed_bytes);
+}
+
 static u64 memcomp_limit_bytes(void)
 {
 	return (u64)READ_ONCE(memcomp_limit_mb) << 20;
