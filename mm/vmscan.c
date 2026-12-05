@@ -1550,8 +1550,9 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 
 #ifdef CONFIG_MEMCOMP
 		if (reclaimed && !mapping_exiting(mapping) &&
-		    !swap_memcomp_transport_test(swp_swap_info(swap),
-					 swp_offset(swap)))
+		    (swp_type(swap) >= MAX_SWAPFILES ||
+		     !swap_memcomp_transport_test(swp_swap_info(swap),
+					  swp_offset(swap))))
 #else
 		if (reclaimed && !mapping_exiting(mapping))
 #endif
