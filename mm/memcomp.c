@@ -789,6 +789,8 @@ static DEFINE_PER_CPU(struct memcomp_decomp_ctx, memcomp_decomp_ctxs) = {
 };
 
 static bool memcomp_enabled;
+/* Compressed-pool footprint cap in MiB; 0 means unlimited. */
+static unsigned long memcomp_limit_mb;
 static char memcomp_compressor[MEMCOMP_COMPRESSOR_NAME_LEN] =
 	MEMCOMP_DEFAULT_COMPRESSOR;
 /* Serializes compressor selection and publication of an async pool. */
@@ -1523,6 +1525,18 @@ static u64 memcomp_pool_total_size(void)
 		total += (zs_get_total_pages(memcomp_pools[i]) << PAGE_SHIFT);
 
 	return total;
+}
+
+static u64 memcomp_limit_bytes(void)
+{
+	return (u64)READ_ONCE(memcomp_limit_mb) << 20;
+}
+
+static bool memcomp_limit_reached(void)
+{
+	u64 limit = memcomp_limit_bytes();
+
+	return limit && memcomp_pool_total_size() >= limit;
 }
 
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
@@ -2629,6 +2643,9 @@ static int memcomp_zs_malloc(struct zs_pool *pool, unsigned int size,
 {
 	unsigned long obj;
 	int ret;
+
+	if (memcomp_limit_reached())
+		return -ENOSPC;
 
 	obj = zs_malloc(pool, size, memcomp_zs_gfp(true));
 	if (!IS_ERR_VALUE(obj)) {
@@ -5860,6 +5877,31 @@ static ssize_t compressor_store(struct kobject *kobj,
 	return ret ? ret : (ssize_t)count;
 }
 
+static ssize_t limit_mb_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", READ_ONCE(memcomp_limit_mb));
+}
+
+static ssize_t limit_mb_store(struct kobject *kobj,
+			      struct kobj_attribute *attr, const char *buf,
+			      size_t count)
+{
+	unsigned long mb;
+	u64 max_mb;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &mb);
+	if (ret)
+		return ret;
+
+	max_mb = ((u64)totalram_pages() * PAGE_SIZE) >> 20;
+	if (mb > max_mb)
+		mb = max_mb;
+	WRITE_ONCE(memcomp_limit_mb, mb);
+	return count;
+}
+
 static ssize_t compressor_show(struct kobject *kobj,
 			       struct kobj_attribute *attr, char *buf)
 {
@@ -6491,6 +6533,7 @@ static ssize_t admission_events_show(struct kobject *kobj,
 #endif
 
 static struct kobj_attribute stat_attr = __ATTR_RO(stat);
+static struct kobj_attribute limit_mb_attr = __ATTR_RW(limit_mb);
 static struct kobj_attribute compressor_attr =
 	__ATTR(compressor, 0644, compressor_show, compressor_store);
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
@@ -6509,6 +6552,7 @@ static struct kobj_attribute execution_events_attr =
 
 static struct attribute *memcomp_attrs[] = {
 	&stat_attr.attr,
+	&limit_mb_attr.attr,
 	&compressor_attr.attr,
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 	&placement_events_attr.attr,
