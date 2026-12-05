@@ -378,6 +378,9 @@ struct swap_info_struct {
 static inline void swap_memcomp_transport_set(struct swap_info_struct *si,
 					      unsigned long offset)
 {
+	if (!si || !si->memcomp_transport)
+		return;
+
 	set_bit(offset, si->memcomp_transport);
 }
 
