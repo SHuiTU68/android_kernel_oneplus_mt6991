@@ -309,9 +309,15 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
 
 	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
 	if (kswapd) {
+		/*
+		 * kswapd must never compress inline: keep every payload on the
+		 * worker queue, and skip the folio when the queue is full rather
+		 * than burning kswapd's CPU on a synchronous compression.
+		 */
 		if (memcomp_comp_queue_len >= MEMCOMP_COMP_QUEUE_MAX) {
 			spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
-			return false;
+			*ret = -EBUSY;
+			return true;
 		}
 	} else if (memcomp_comp_queue_len + memcomp_comp_busy >=
 		   MEMCOMP_NR_COMP_WORKERS) {
