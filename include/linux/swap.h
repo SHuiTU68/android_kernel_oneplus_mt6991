@@ -391,6 +391,9 @@ static inline void swap_memcomp_transport_clear(struct swap_info_struct *si,
 	unsigned int i;
 
 	/* Adjacent slots can be freed concurrently under different cluster locks. */
+	if (!si || !si->memcomp_transport)
+		return;
+
 	for (i = 0; i < nr; i++)
 		clear_bit(offset + i, si->memcomp_transport);
 }
