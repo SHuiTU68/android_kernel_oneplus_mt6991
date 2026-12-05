@@ -140,6 +140,11 @@ static bool memcomp_payload_is_zstd(const void *src, unsigned int len)
  * sleepable, the caller compresses inline exactly as before.
  */
 #define MEMCOMP_NR_COMP_WORKERS	2
+/* Bound queued work so direct reclaim cannot sit behind a long backlog. */
+#define MEMCOMP_COMP_QUEUE_MAX		8
+/* A direct-reclaim offload slower than this throttles later stores on the CPU. */
+#define MEMCOMP_DIRECT_SLOW_NS		(5ULL * NSEC_PER_MSEC)
+#define MEMCOMP_DIRECT_SKIP_JIFFIES	(HZ / 50)
 
 struct memcomp_comp_job {
 	struct list_head list;
@@ -158,6 +163,9 @@ static DECLARE_WAIT_QUEUE_HEAD(memcomp_comp_queue_wait);
 static struct task_struct *memcomp_comp_workers[MEMCOMP_NR_COMP_WORKERS];
 static bool memcomp_comp_workers_ready;
 static bool memcomp_comp_workers_stop;
+static unsigned int memcomp_comp_queue_len;
+static unsigned int memcomp_comp_busy;
+static DEFINE_PER_CPU(unsigned long, memcomp_direct_skip_until);
 
 static void memcomp_comp_finish_job(struct memcomp_comp_job *job, int ret)
 {
@@ -182,11 +190,16 @@ static int memcomp_comp_worker(void *arg)
 		job = list_first_entry(&memcomp_comp_queue,
 				       struct memcomp_comp_job, list);
 		list_del_init(&job->list);
+		memcomp_comp_queue_len--;
+		memcomp_comp_busy++;
 		spin_unlock(&memcomp_comp_queue_lock);
 
 		memcomp_comp_finish_job(job,
 			crypto_comp_compress(job->tfm, job->src, job->src_len,
 					     job->dst, job->dst_len));
+		spin_lock(&memcomp_comp_queue_lock);
+		memcomp_comp_busy--;
+		spin_unlock(&memcomp_comp_queue_lock);
 	}
 	return 0;
 }
@@ -233,6 +246,7 @@ static void memcomp_comp_workers_exit(void)
 	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
 	list_for_each_entry(job, &memcomp_comp_queue, list)
 		job->ret = -EIO;
+	memcomp_comp_queue_len = 0;
 	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
 	/* Fail the queued jobs so no submitter waits on a dead worker. */
 	while (!list_empty(&memcomp_comp_queue)) {
@@ -267,11 +281,22 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
 {
 	struct memcomp_comp_job job;
 	unsigned long flags;
+	unsigned long skip_until;
+	u64 start_ns;
+	int cpu = raw_smp_processor_id();
+	bool kswapd;
 
 	if (!smp_load_acquire(&memcomp_comp_workers_ready))
 		return false;
 	if (in_interrupt() || irqs_disabled())
 		return false;
+
+	kswapd = current_is_kswapd();
+	skip_until = READ_ONCE(per_cpu(memcomp_direct_skip_until, cpu));
+	if (!kswapd && time_before(jiffies, skip_until)) {
+		*ret = -EBUSY;
+		return true;
+	}
 
 	INIT_LIST_HEAD(&job.list);
 	job.tfm = tfm;
@@ -283,12 +308,31 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
 	init_completion(&job.done);
 
 	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
+	if (kswapd) {
+		if (memcomp_comp_queue_len >= MEMCOMP_COMP_QUEUE_MAX) {
+			spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+			return false;
+		}
+	} else if (memcomp_comp_queue_len + memcomp_comp_busy >=
+		   MEMCOMP_NR_COMP_WORKERS) {
+		/*
+		 * Direct reclaim must not queue behind work that is already
+		 * running: compress inline instead of waiting for a worker.
+		 */
+		spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+		return false;
+	}
+	memcomp_comp_queue_len++;
 	list_add_tail(&job.list, &memcomp_comp_queue);
 	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
 	wake_up(&memcomp_comp_queue_wait);
 
+	start_ns = ktime_get_ns();
 	wait_for_completion(&job.done);
 	*ret = job.ret;
+	if (!kswapd && ktime_get_ns() - start_ns > MEMCOMP_DIRECT_SLOW_NS)
+		WRITE_ONCE(per_cpu(memcomp_direct_skip_until, cpu),
+			   jiffies + MEMCOMP_DIRECT_SKIP_JIFFIES);
 	return true;
 }
 #define MEMCOMP_MAX_BORROWED_COMP_CTXS 1
