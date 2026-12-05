@@ -396,6 +396,9 @@ static inline void swap_memcomp_transport_clear(struct swap_info_struct *si,
 static inline bool swap_memcomp_transport_test(struct swap_info_struct *si,
 					       unsigned long offset)
 {
+	if (!si || !si->memcomp_transport)
+		return false;
+
 	return test_bit(offset, si->memcomp_transport);
 }
 
