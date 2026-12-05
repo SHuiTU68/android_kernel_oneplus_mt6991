@@ -3589,6 +3589,9 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	u8 target;
 	bool allow_slow;
 	void *dst;
+	struct crypto_comp *kswapd_tfm = NULL;
+	void *kswapd_dst = NULL;
+	bool kswapd_offloaded = false;
 	int ret;
 
 	lockdep_assert_held(&ctx->lock);
@@ -3644,6 +3647,30 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	if (staging)
 		preempt_disable();
 	compress_timing = memcomp_compress_timing_start(timing);
+	/*
+	 * A kswapd store can run while holding ctx->lock.  Waiting for a worker
+	 * under that mutex serialises every other store on the same memcg, and
+	 * the worker can itself need the compressor.  Give kswapd a private
+	 * compressor instance and destination buffer so the mutex can be
+	 * dropped while the worker (or the inline fallback) compresses.
+	 */
+	if (!staging && current_is_kswapd() &&
+	    smp_load_acquire(&memcomp_comp_workers_ready)) {
+		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(ctx->tfm), 0, 0);
+		if (!IS_ERR(kswapd_tfm)) {
+			kswapd_dst = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
+					     GFP_KERNEL);
+			if (kswapd_dst) {
+				compressed = kswapd_dst;
+				kswapd_offloaded = true;
+			} else {
+				crypto_free_comp(kswapd_tfm);
+				kswapd_tfm = NULL;
+			}
+		} else {
+			kswapd_tfm = NULL;
+		}
+	}
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	ctx->kunit_compress_preempt_count = preempt_count();
 	ctx->kunit_compress_dst = compressed;
@@ -3651,14 +3678,28 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	ctx->kunit_compress_error = 0;
 	if (!ret)
 #endif
-		if (!memcomp_comp_offload(ctx->tfm, src, src_len, compressed,
+	if (kswapd_offloaded) {
+		mutex_unlock(&ctx->lock);
+		if (!memcomp_comp_offload(kswapd_tfm, src, src_len, compressed,
 					  &dst_len, &ret))
-			ret = crypto_comp_compress(ctx->tfm, src, src_len,
+			ret = crypto_comp_compress(kswapd_tfm, src, src_len,
 						   compressed, &dst_len);
+		mutex_lock(&ctx->lock);
+		crypto_free_comp(kswapd_tfm);
+		kswapd_tfm = NULL;
+	} else if (!memcomp_comp_offload(ctx->tfm, src, src_len, compressed,
+					  &dst_len, &ret)) {
+		ret = crypto_comp_compress(ctx->tfm, src, src_len,
+					   compressed, &dst_len);
+	}
 	ret = memcomp_compress_result(ret, &dst_len, src_len);
 	if (!ret)
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
 							huge_class_size);
+	if (ret) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
+	}
 	/* Nothing after this point is compression. */
 	compress_timing =
 		memcomp_compress_timing_end(timing, compress_timing);
@@ -3681,6 +3722,10 @@ have_payload:
 	if (ret) {
 		memcomp_debug_inc(&memcomp_compress_fail);
 		return ret;
+	}
+	if (kswapd_dst) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
 	}
 	if (raw_reason != MEMCOMP_RAW_NONE) {
 		if (raw_reason == MEMCOMP_RAW_HUGE_CLASS)
@@ -3710,6 +3755,8 @@ have_payload:
 	ret = memcomp_payload_zs_malloc(pool, dst_len, handle, allow_slow,
 					store);
 	if (ret) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
 		if (!allow_provisional_raw) {
 			memcomp_debug_inc(&memcomp_raw_reject_zs_fallback);
 			memcomp_ctx_timing_phase_end(timing, timing_start,
@@ -3744,6 +3791,8 @@ have_payload:
 	}
 	memcpy(dst, compressed, dst_len);
 	zs_unmap_object(pool, *handle);
+	kfree(kswapd_dst);
+	kswapd_dst = NULL;
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	/* Observe the supplied bytes only after the real object copy. */
 	if (precomp && compressed == precomp->buf && dst_len == precomp->len)
