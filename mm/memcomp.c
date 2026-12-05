@@ -73,6 +73,224 @@
  */
 #define MEMCOMP_NR_POOLS 1
 #define MEMCOMP_MAX_COMP_CTXS 32
+
+/*
+ * Runtime codec switching (Patch A).
+ *
+ * Two codecs stay resident: the one the compression contexts currently hold
+ * and the other one, whose transform objects wait in memcomp_alt_comp_tfms
+ * until a switch exchanges the two.  Nothing is ever freed, so a context
+ * pointer read without its lock stays valid.  Payloads carry no codec tag:
+ * the decoder recognises a zstd frame, and falls back to trying the other
+ * transform when the first one fails.
+ */
+#define MEMCOMP_NR_CODECS	2
+static const char *const memcomp_codec_names[MEMCOMP_NR_CODECS] = {
+	"lz4", "zstd",
+};
+static const char *memcomp_comp_active;
+static const char *memcomp_comp_alt;
+static struct crypto_comp *memcomp_alt_comp_tfms[MEMCOMP_MAX_COMP_CTXS];
+
+static const char *memcomp_alt_codec_name(void)
+{
+	if (!memcomp_comp_active)
+		return NULL;
+	if (!strcmp(memcomp_comp_active, memcomp_codec_names[0]))
+		return memcomp_codec_names[1];
+	if (!strcmp(memcomp_comp_active, memcomp_codec_names[1]))
+		return memcomp_codec_names[0];
+	return NULL;
+}
+
+/*
+ * Map any spelling of a codec name onto the static table entry, never onto
+ * the caller's buffer: a pointer stored here has to outlive the write that
+ * carried it, and a sysfs write buffer lives on the writer's stack.
+ */
+static const char *memcomp_codec_canonical(const char *name)
+{
+	unsigned int i;
+
+	if (!name)
+		return NULL;
+	for (i = 0; i < MEMCOMP_NR_CODECS; i++)
+		if (!strcmp(name, memcomp_codec_names[i]))
+			return memcomp_codec_names[i];
+	return NULL;
+}
+
+/* zstd frames start with the little-endian magic 0xFD2FB528. */
+static bool memcomp_payload_is_zstd(const void *src, unsigned int len)
+{
+	const unsigned char *p = src;
+
+	return len >= 4 && p[0] == 0x28 && p[1] == 0xb5 && p[2] == 0x2f &&
+	       p[3] == 0xfd;
+}
+/*
+ * Two compression workers (Patch B).
+ *
+ * The reclaim path used to compress inline, on the CPU, with preemption
+ * disabled because the staging buffer was per-CPU.  When a worker pool is
+ * available the job is handed to one of two kthreads instead: the compressing
+ * thread no longer runs with the submitter's scheduling context, and the
+ * per-CPU staging buffer is not used, so nothing here needs preemption
+ * disabled.  If the pool could not be started, or the caller is not
+ * sleepable, the caller compresses inline exactly as before.
+ */
+#define MEMCOMP_NR_COMP_WORKERS	2
+
+struct memcomp_comp_job {
+	struct list_head list;
+	struct crypto_comp *tfm;
+	const void *src;
+	unsigned int src_len;
+	void *dst;
+	unsigned int *dst_len;
+	int ret;
+	struct completion done;
+};
+
+static LIST_HEAD(memcomp_comp_queue);
+static DEFINE_SPINLOCK(memcomp_comp_queue_lock);
+static DECLARE_WAIT_QUEUE_HEAD(memcomp_comp_queue_wait);
+static struct task_struct *memcomp_comp_workers[MEMCOMP_NR_COMP_WORKERS];
+static bool memcomp_comp_workers_ready;
+static bool memcomp_comp_workers_stop;
+
+static void memcomp_comp_finish_job(struct memcomp_comp_job *job, int ret)
+{
+	job->ret = ret;
+	complete(&job->done);
+}
+
+static int memcomp_comp_worker(void *arg)
+{
+	// no freezer participation: these workers only run bounded jobs
+	while (!kthread_should_stop()) {
+		struct memcomp_comp_job *job;
+
+		wait_event_freezable(memcomp_comp_queue_wait,
+				     !list_empty(&memcomp_comp_queue) ||
+				     kthread_should_stop());
+		spin_lock(&memcomp_comp_queue_lock);
+		if (list_empty(&memcomp_comp_queue)) {
+			spin_unlock(&memcomp_comp_queue_lock);
+			continue;
+		}
+		job = list_first_entry(&memcomp_comp_queue,
+				       struct memcomp_comp_job, list);
+		list_del_init(&job->list);
+		spin_unlock(&memcomp_comp_queue_lock);
+
+		memcomp_comp_finish_job(job,
+			crypto_comp_compress(job->tfm, job->src, job->src_len,
+					     job->dst, job->dst_len));
+	}
+	return 0;
+}
+
+static int memcomp_comp_workers_init(void)
+{
+	int i;
+
+	if (smp_load_acquire(&memcomp_comp_workers_ready))
+		return 0;
+
+	WRITE_ONCE(memcomp_comp_workers_stop, false);
+	for (i = 0; i < MEMCOMP_NR_COMP_WORKERS; i++) {
+		struct task_struct *task;
+
+		task = kthread_run(memcomp_comp_worker, NULL, "memcomp/%d", i);
+		if (IS_ERR(task))
+			goto err_stop;
+		memcomp_comp_workers[i] = task;
+	}
+	smp_store_release(&memcomp_comp_workers_ready, true);
+	pr_info("compression workers: %d\n", MEMCOMP_NR_COMP_WORKERS);
+	return 0;
+
+err_stop:
+	while (--i >= 0) {
+		kthread_stop(memcomp_comp_workers[i]);
+		memcomp_comp_workers[i] = NULL;
+	}
+	return -ENOMEM;
+}
+
+static void memcomp_comp_workers_exit(void)
+{
+	struct memcomp_comp_job *job;
+	unsigned long flags;
+	int i;
+
+	if (!smp_load_acquire(&memcomp_comp_workers_ready))
+		return;
+	WRITE_ONCE(memcomp_comp_workers_stop, true);
+	smp_store_release(&memcomp_comp_workers_ready, false);
+
+	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
+	list_for_each_entry(job, &memcomp_comp_queue, list)
+		job->ret = -EIO;
+	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+	/* Fail the queued jobs so no submitter waits on a dead worker. */
+	while (!list_empty(&memcomp_comp_queue)) {
+		spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
+		if (list_empty(&memcomp_comp_queue)) {
+			spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+			break;
+		}
+		job = list_first_entry(&memcomp_comp_queue,
+				       struct memcomp_comp_job, list);
+		list_del_init(&job->list);
+		spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+		memcomp_comp_finish_job(job, -EIO);
+	}
+
+	for (i = 0; i < MEMCOMP_NR_COMP_WORKERS; i++) {
+		if (!memcomp_comp_workers[i])
+			continue;
+		wake_up_process(memcomp_comp_workers[i]);
+		kthread_stop(memcomp_comp_workers[i]);
+		memcomp_comp_workers[i] = NULL;
+	}
+}
+
+/*
+ * Hand one compression to a worker.  Returns false when the caller must
+ * compress inline: no pool, or a context that may not sleep.
+ */
+static bool memcomp_comp_offload(struct crypto_comp *tfm,
+				 const void *src, unsigned int src_len,
+				 void *dst, unsigned int *dst_len, int *ret)
+{
+	struct memcomp_comp_job job;
+	unsigned long flags;
+
+	if (!smp_load_acquire(&memcomp_comp_workers_ready))
+		return false;
+	if (in_interrupt() || irqs_disabled())
+		return false;
+
+	INIT_LIST_HEAD(&job.list);
+	job.tfm = tfm;
+	job.src = src;
+	job.src_len = src_len;
+	job.dst = dst;
+	job.dst_len = dst_len;
+	job.ret = 0;
+	init_completion(&job.done);
+
+	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
+	list_add_tail(&job.list, &memcomp_comp_queue);
+	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+	wake_up(&memcomp_comp_queue_wait);
+
+	wait_for_completion(&job.done);
+	*ret = job.ret;
+	return true;
+}
 #define MEMCOMP_MAX_BORROWED_COMP_CTXS 1
 #define MEMCOMP_DEFAULT_COMPRESSOR CONFIG_MEMCOMP_DEFAULT_COMPRESSOR
 #define MEMCOMP_MAX_COMPRESSED_SIZE (2 * PAGE_SIZE)
@@ -562,6 +780,8 @@ static atomic64_t
 struct memcomp_decomp_ctx {
 	local_lock_t lock;
 	struct crypto_comp *tfm;
+	/* Codec a runtime switch selected; @tfm stays the boot codec. */
+	struct crypto_comp *switch_tfm;
 };
 
 static DEFINE_PER_CPU(struct memcomp_decomp_ctx, memcomp_decomp_ctxs) = {
@@ -2461,12 +2681,19 @@ memcomp_payload_zs_malloc(struct zs_pool *pool, unsigned int size,
 #endif
 }
 
+static bool memcomp_boot_codec_is_zstd(void)
+{
+	return !strcmp(memcomp_compressor, "zstd");
+}
+
 static int memcomp_decompress_payload(const void *src,
 				      unsigned int compressed_len,
 					  void *dst)
 {
 	struct memcomp_decomp_ctx *decomp_ctx;
+	struct crypto_comp *tfm, *other;
 	unsigned int decompressed_len;
+	bool zstd_frame;
 	int ret;
 
 	if (compressed_len > PAGE_SIZE)
@@ -2479,9 +2706,24 @@ static int memcomp_decompress_payload(const void *src,
 
 	local_lock(&memcomp_decomp_ctxs.lock);
 	decomp_ctx = this_cpu_ptr(&memcomp_decomp_ctxs);
+	zstd_frame = memcomp_payload_is_zstd(src, compressed_len);
+	tfm = (zstd_frame == memcomp_boot_codec_is_zstd()) ?
+		      decomp_ctx->tfm : decomp_ctx->switch_tfm;
+	if (!tfm)
+		tfm = decomp_ctx->tfm;
 	decompressed_len = PAGE_SIZE;
-	ret = crypto_comp_decompress(decomp_ctx->tfm, src, compressed_len,
-				     dst, &decompressed_len);
+	ret = crypto_comp_decompress(tfm, src, compressed_len, dst,
+				     &decompressed_len);
+	if (ret || decompressed_len != PAGE_SIZE) {
+		other = tfm == decomp_ctx->switch_tfm ?
+				decomp_ctx->tfm : decomp_ctx->switch_tfm;
+		if (other && other != tfm) {
+			decompressed_len = PAGE_SIZE;
+			ret = crypto_comp_decompress(other, src,
+						     compressed_len, dst,
+						     &decompressed_len);
+		}
+	}
 	local_unlock(&memcomp_decomp_ctxs.lock);
 
 	if (ret)
@@ -3315,7 +3557,8 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	pool = memcomp_pools[target];
 	huge_class_size = zs_huge_class_size(pool);
 	allow_slow = ctx->background;
-	if (store && ctx->direct_staging) {
+	if (store && ctx->direct_staging &&
+	    !smp_load_acquire(&memcomp_comp_workers_ready)) {
 		WARN_ON_ONCE(store->staging);
 		staging = memcomp_direct_staging_try_get();
 		store->staging = staging;
@@ -3333,8 +3576,10 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	ctx->kunit_compress_error = 0;
 	if (!ret)
 #endif
-		ret = crypto_comp_compress(ctx->tfm, src, src_len,
-					   compressed, &dst_len);
+		if (!memcomp_comp_offload(ctx->tfm, src, src_len, compressed,
+					  &dst_len, &ret))
+			ret = crypto_comp_compress(ctx->tfm, src, src_len,
+						   compressed, &dst_len);
 	ret = memcomp_compress_result(ret, &dst_len, src_len);
 	if (!ret)
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
@@ -5194,6 +5439,10 @@ static void memcomp_destroy_decomp_ctxs(void)
 			crypto_free_comp(ctx->tfm);
 			ctx->tfm = NULL;
 		}
+		if (ctx->switch_tfm) {
+			crypto_free_comp(ctx->switch_tfm);
+			ctx->switch_tfm = NULL;
+		}
 	}
 }
 
@@ -5359,6 +5608,8 @@ static int memcomp_start(void)
 	/* Make every initialized resource visible before enabling callers. */
 	smp_store_release(&memcomp_enabled, true);
 	pr_info("using %s\n", memcomp_compressor);
+	/* Caller already holds memcomp_select_lock. */
+	memcomp_comp_active = memcomp_compressor;
 
 	return 0;
 
@@ -5507,6 +5758,108 @@ static ssize_t stat_show(struct kobject *kobj,
 			  memcomp_pool_total_size());
 }
 
+/*
+ * Fill the retired transform slots with @name so a switch can exchange them
+ * with the live ones, and make sure every CPU has a decompression transform
+ * for it.  Caller holds memcomp_select_lock.
+ */
+static int memcomp_codec_prepare(const char *name)
+{
+	int cpu, i;
+
+	if (!name)
+		return -ENODEV;
+	name = memcomp_codec_canonical(name);
+	if (!name)
+		return -EINVAL;
+	if (memcomp_comp_alt && !strcmp(memcomp_comp_alt, name))
+		return 0;
+
+	for (i = 0; i < memcomp_nr_comp_ctxs; i++) {
+		struct crypto_comp *tfm;
+
+		if (memcomp_alt_comp_tfms[i])
+			continue;
+		tfm = crypto_alloc_comp(name, 0, 0);
+		if (IS_ERR(tfm))
+			return -ENOMEM;
+		memcomp_alt_comp_tfms[i] = tfm;
+	}
+
+	for_each_possible_cpu(cpu) {
+		struct memcomp_decomp_ctx *ctx = &per_cpu(memcomp_decomp_ctxs, cpu);
+
+		if (ctx->switch_tfm)
+			continue;
+		ctx->switch_tfm = crypto_alloc_comp(name, 0, 0);
+		if (IS_ERR(ctx->switch_tfm)) {
+			ctx->switch_tfm = NULL;
+			return -ENOMEM;
+		}
+	}
+
+	memcomp_comp_alt = name;
+	return 0;
+}
+
+/*
+ * Exchange the live transform objects with the retired ones.  The pointers are
+ * swapped one by one and never freed: a in-flight compression through the old
+ * pointer still produces a payload the decoder reads, because the decoder
+ * recognises the codec from the payload itself.
+ */
+static void memcomp_codec_swap(void)
+{
+	const char *name = memcomp_comp_active;
+	int i;
+
+	for (i = 0; i < memcomp_nr_comp_ctxs; i++) {
+		struct crypto_comp *tmp = memcomp_comp_ctxs[i].tfm;
+
+		memcomp_comp_ctxs[i].tfm = memcomp_alt_comp_tfms[i];
+		memcomp_alt_comp_tfms[i] = tmp;
+	}
+	memcomp_comp_active = memcomp_comp_alt;
+	memcomp_comp_alt = memcomp_codec_canonical(name);
+}
+
+static ssize_t compressor_store(struct kobject *kobj,
+				struct kobj_attribute *attr, const char *buf,
+				size_t count)
+{
+	char name[MEMCOMP_COMPRESSOR_NAME_LEN];
+	const char *alt;
+	size_t len = count;
+	int ret = 0;
+
+	if (!len || len >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, buf, len);
+	name[len] = '\0';
+	while (len && (name[len - 1] == '\n' || name[len - 1] == '\r' ||
+		       name[len - 1] == ' ' || name[len - 1] == '\t'))
+		name[--len] = '\0';
+	if (!len)
+		return -EINVAL;
+
+	mutex_lock(&memcomp_select_lock);
+	alt = memcomp_alt_codec_name();
+	if (memcomp_comp_active && !strcmp(name, memcomp_comp_active)) {
+		/* Already compressing with it. */
+	} else if (memcomp_comp_alt && !strcmp(name, memcomp_comp_alt)) {
+		memcomp_codec_swap();
+	} else if (alt && !strcmp(name, alt)) {
+		ret = memcomp_codec_prepare(name);
+		if (!ret)
+			memcomp_codec_swap();
+	} else {
+		ret = -EINVAL;
+	}
+	mutex_unlock(&memcomp_select_lock);
+
+	return ret ? ret : (ssize_t)count;
+}
+
 static ssize_t compressor_show(struct kobject *kobj,
 			       struct kobj_attribute *attr, char *buf)
 {
@@ -5514,7 +5867,9 @@ static ssize_t compressor_show(struct kobject *kobj,
 
 	/* The name can still fall back while a late compressor is awaited. */
 	mutex_lock(&memcomp_select_lock);
-	len = sysfs_emit(buf, "%s\n", memcomp_compressor);
+	len = sysfs_emit(buf, "%s\n",
+			  memcomp_comp_active ? memcomp_comp_active :
+					       memcomp_compressor);
 	mutex_unlock(&memcomp_select_lock);
 	return len;
 }
@@ -6136,7 +6491,8 @@ static ssize_t admission_events_show(struct kobject *kobj,
 #endif
 
 static struct kobj_attribute stat_attr = __ATTR_RO(stat);
-static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
+static struct kobj_attribute compressor_attr =
+	__ATTR(compressor, 0644, compressor_show, compressor_store);
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 static struct kobj_attribute placement_events_attr =
 	__ATTR_RO(placement_events);
@@ -6175,6 +6531,7 @@ static int __init memcomp_sysfs_init(void)
 {
 	if (!mm_kobj)
 		return -EINVAL;
+	memcomp_comp_workers_init();
 
 	return sysfs_create_group(mm_kobj, &memcomp_attr_group);
 }
