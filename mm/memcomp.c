@@ -3937,6 +3937,18 @@ static void memcomp_drop_swapcache_folio(struct folio *folio, bool dirty)
 		 * leaves the folio to reclaim.
 		 */
 		folio_free_swap(folio);
+		/*
+		 * Some vendor trees clear PG_swapcache in
+		 * __delete_from_swap_cache() before dropping the swap
+		 * address_space mapping.  A folio that stays on the LRU then
+		 * reaches __remove_mapping() with a swap mapping but no
+		 * PG_swapcache, and that path dereferences mapping->host,
+		 * which is NULL for the swap address space.  The deletion
+		 * already happened under the folio lock above, so dropping
+		 * the stale mapping here closes that window.
+		 */
+		if (!folio_test_swapcache(folio))
+			folio->mapping = NULL;
 	}
 	folio_unlock(folio);
 	folio_put(folio);
