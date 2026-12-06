@@ -38,6 +38,7 @@ struct zms_block_hdr {
 	__le16	count;
 	__le16	used;
 	__le16	flags;
+	u8	reserved[6];
 	__le32	crc;
 } __packed;
 
