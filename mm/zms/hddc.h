@@ -60,6 +60,8 @@ void hddc_destroy(struct hddc_dev *hdev);
  */
 int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len);
 int hddc_load(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len);
+int hddc_load_len(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len,
+		  size_t *out_len);
 int hddc_evict(struct hddc_dev *hdev, u32 obj_id);
 
 /*
