@@ -247,6 +247,16 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	ret = zms_store(hdev->zms, obj_id, data, len);
 	if (ret)
 		goto out;
+	/*
+	 * Make the raw base loadable before publishing a slot for it.  ZMS may
+	 * otherwise keep it in the pending batch, and an immediate alias/delta
+	 * load would see -ENOENT.
+	 */
+	ret = zms_flush(hdev->zms);
+	if (ret) {
+		zms_evict(hdev->zms, obj_id);
+		goto out;
+	}
 
 	s = hddc_alloc_slot(hdev, obj_id);
 	if (!s) {
