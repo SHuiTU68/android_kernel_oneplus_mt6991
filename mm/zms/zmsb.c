@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * zmsb - a small block device whose 4 KiB blocks are compressed and
+ * deduplicated by HDDC/ZMS.
+ *
+ * The device is a normal block device: swap (or any other user) submits
+ * bios to it.  Unlike the memcomp synthetic swap-cache path, the swap
+ * address_space here contains ordinary swapcache folios owned by the swap
+ * code, so reclaim never sees a folio whose PG_swapcache was cleared by
+ * memcomp.  The compressed payload lives in ZMS/HDDC instead.
+ */
+#include <linux/bio.h>
+#include <linux/blk-mq.h>
+#include <linux/blkdev.h>
+#include <linux/crypto.h>
+#include <linux/highmem.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include "hddc.h"
+#include "zms.h"
+
+#define ZMSB_NAME	"zmsb0"
+#define ZMSB_BLOCK_SIZE	4096U
+#define ZMSB_SECTORS	(ZMSB_BLOCK_SIZE >> SECTOR_SHIFT)
+
+struct zmsb_dev {
+	struct zms_dev		zms;
+	struct hddc_dev		hddc;
+	struct blk_mq_tag_set	tag_set;
+	struct gendisk		*disk;
+	u8			*store;
+	unsigned long		*committed;
+	u32			max_blocks;
+};
+
+static unsigned int zmsb_mb = 512;
+module_param(zmsb_mb, uint, 0444);
+MODULE_PARM_DESC(zmsb_mb, "capacity in MiB (0 disables the device)");
+
+static int zmsb_read_block(void *ctx, u32 block_id, void *buf, size_t len)
+{
+	struct zmsb_dev *dev = ctx;
+
+	if (!dev || block_id >= dev->max_blocks || len != ZMSB_BLOCK_SIZE)
+		return -EINVAL;
+	memcpy(buf, dev->store + (size_t)block_id * ZMSB_BLOCK_SIZE, len);
+	return 0;
+}
+
+static int zmsb_write_block(void *ctx, u32 block_id, const void *buf, size_t len)
+{
+	struct zmsb_dev *dev = ctx;
+
+	if (!dev || block_id >= dev->max_blocks || len != ZMSB_BLOCK_SIZE)
+		return -EINVAL;
+	memcpy(dev->store + (size_t)block_id * ZMSB_BLOCK_SIZE, buf, len);
+	return 0;
+}
+
+static int zmsb_commit(void *ctx, u32 block_id, u32 generation)
+{
+	struct zmsb_dev *dev = ctx;
+
+	(void)generation;
+	if (!dev || block_id >= dev->max_blocks)
+		return -EINVAL;
+	__set_bit(block_id, dev->committed);
+	return 0;
+}
+
+static int zmsb_read_commit(void *ctx, u32 block_id, u32 *generation)
+{
+	struct zmsb_dev *dev = ctx;
+
+	if (!dev || block_id >= dev->max_blocks || !generation)
+		return -EINVAL;
+	if (!test_bit(block_id, dev->committed))
+		return -ENOENT;
+	*generation = 1;
+	return 0;
+}
+
+static const struct zms_backing_ops zmsb_backing_ops = {
+	.read_block	= zmsb_read_block,
+	.write_block	= zmsb_write_block,
+	.commit		= zmsb_commit,
+	.read_commit	= zmsb_read_commit,
+};
+
+static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
+			    const void *src)
+{
+	size_t clen = 0;
+
+	return hddc_compress_store(&dev->hddc, block_id, src,
+				   ZMSB_BLOCK_SIZE, "zstd", &clen);
+}
+
+static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
+{
+	struct crypto_comp *tfm;
+	void *cbuf;
+	size_t clen = 0;
+	unsigned int dlen = ZMSB_BLOCK_SIZE;
+	int ret;
+
+	cbuf = kmalloc(ZMS_DATA_CAP, GFP_NOIO);
+	if (!cbuf)
+		return -ENOMEM;
+
+	ret = hddc_load_len(&dev->hddc, block_id, cbuf, ZMS_DATA_CAP, &clen);
+	if (ret)
+		goto out;
+
+	tfm = crypto_alloc_comp("zstd", 0, 0);
+	if (IS_ERR(tfm)) {
+		ret = PTR_ERR(tfm);
+		goto out;
+	}
+	ret = crypto_comp_decompress(tfm, cbuf, clen, dst, &dlen);
+	crypto_free_comp(tfm);
+	if (!ret && dlen != ZMSB_BLOCK_SIZE)
+		ret = -EIO;
+out:
+	kfree(cbuf);
+	return ret;
+}
+
+static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
+				  const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	struct zmsb_dev *dev = rq->q->queuedata;
+	struct bio *bio;
+	blk_status_t status = BLK_STS_OK;
+
+	if (!dev) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+
+	blk_mq_start_request(rq);
+
+	for (bio = rq->bio; bio; bio = bio->bi_next) {
+		struct bio_vec bv;
+		struct bvec_iter iter;
+
+		bio_for_each_segment(bv, bio, iter) {
+			sector_t sec = bio->bi_iter.bi_sector + iter.bi_sector;
+			u32 block_id;
+			void *p;
+			int ret;
+
+			if ((sec & (ZMSB_SECTORS - 1)) ||
+			    bv.bv_len != ZMSB_BLOCK_SIZE) {
+				status = BLK_STS_IOERR;
+				break;
+			}
+			block_id = (u32)(sec >> 3);
+			if (block_id >= dev->max_blocks) {
+				status = BLK_STS_IOERR;
+				break;
+			}
+
+			p = kmap_local_page(bv.bv_page) + bv.bv_offset;
+			if (op_is_write(req_op(rq)))
+				ret = zmsb_store_block(dev, block_id, p);
+			else
+				ret = zmsb_load_block(dev, block_id, p);
+			kunmap_local(p);
+
+			if (ret) {
+				status = errno_to_blk_status(ret);
+				break;
+			}
+		}
+		if (status != BLK_STS_OK)
+			break;
+	}
+
+	blk_mq_end_request(rq, status);
+	return BLK_STS_OK;
+}
+
+static const struct blk_mq_ops zmsb_mq_ops = {
+	.queue_rq	= zmsb_queue_rq,
+};
+
+static const struct block_device_operations zmsb_fops = {
+	.owner		= THIS_MODULE,
+};
+
+static struct zmsb_dev *zmsb;
+
+static int __init zmsb_init(void)
+{
+	struct zmsb_dev *dev;
+	u32 max_blocks;
+	int ret;
+
+	if (!zmsb_mb)
+		return 0;
+
+	max_blocks = (zmsb_mb << 20) / ZMSB_BLOCK_SIZE;
+	if (!max_blocks)
+		return -EINVAL;
+
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return -ENOMEM;
+	dev->max_blocks = max_blocks;
+
+	dev->store = vzalloc((size_t)max_blocks * ZMSB_BLOCK_SIZE);
+	dev->committed = bitmap_zalloc(max_blocks, GFP_KERNEL);
+	if (!dev->store || !dev->committed) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	ret = zms_init(&dev->zms, &zmsb_backing_ops, dev, max_blocks,
+		       max_blocks, 16);
+	if (ret)
+		goto err_free;
+	ret = hddc_init(&dev->hddc, &dev->zms, max_blocks);
+	if (ret)
+		goto err_zms;
+
+	dev->tag_set.ops = &zmsb_mq_ops;
+	dev->tag_set.nr_hw_queues = 1;
+	dev->tag_set.queue_depth = 128;
+	dev->tag_set.numa_node = NUMA_NO_NODE;
+	dev->tag_set.flags = BLK_MQ_F_SHOULD_MERGE;
+	dev->tag_set.driver_data = dev;
+	ret = blk_mq_alloc_tag_set(&dev->tag_set);
+	if (ret)
+		goto err_hddc;
+
+	dev->disk = blk_mq_alloc_disk(&dev->tag_set, dev);
+	if (IS_ERR(dev->disk)) {
+		ret = PTR_ERR(dev->disk);
+		goto err_tags;
+	}
+	dev->disk->major = 0;
+	dev->disk->first_minor = 0;
+	dev->disk->minors = 1;
+	dev->disk->fops = &zmsb_fops;
+	dev->disk->private_data = dev;
+	strscpy(dev->disk->disk_name, ZMSB_NAME, DISK_NAME_LEN);
+	set_capacity(dev->disk, (sector_t)max_blocks * ZMSB_SECTORS);
+	ret = add_disk(dev->disk);
+	if (ret)
+		goto err_disk;
+
+	zmsb = dev;
+	pr_info("zmsb: %u MiB, %u blocks, zstd+HDDC\n", zmsb_mb, max_blocks);
+	return 0;
+
+err_disk:
+	put_disk(dev->disk);
+err_tags:
+	blk_mq_free_tag_set(&dev->tag_set);
+err_hddc:
+	hddc_destroy(&dev->hddc);
+err_zms:
+	zms_destroy(&dev->zms);
+err_free:
+	bitmap_free(dev->committed);
+	vfree(dev->store);
+	kfree(dev);
+	return ret;
+}
+
+static void __exit zmsb_exit(void)
+{
+	struct zmsb_dev *dev = zmsb;
+
+	if (!dev)
+		return;
+	del_gendisk(dev->disk);
+	put_disk(dev->disk);
+	blk_mq_free_tag_set(&dev->tag_set);
+	hddc_destroy(&dev->hddc);
+	zms_destroy(&dev->zms);
+	bitmap_free(dev->committed);
+	vfree(dev->store);
+	kfree(dev);
+	zmsb = NULL;
+}
+
+module_init(zmsb_init);
+module_exit(zmsb_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("ZMS/HDDC compressed block device");
