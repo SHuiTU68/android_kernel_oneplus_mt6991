@@ -385,7 +385,7 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  */
 #define MEMCOMP_WRITEBACK_DRAIN_DEADBAND	MEMCOMP_WRITEBACK_DRAIN_STEP
 /* Ceiling sits a deadband above half, so the top of the ramp still grants half. */
-#define MEMCOMP_WRITEBACK_DRAIN_MAX		(MEMCOMP_WRITEBACK_FRAC_ONE / 2 + \
+#define MEMCOMP_WRITEBACK_DRAIN_MAX		(MEMCOMP_WRITEBACK_FRAC_ONE / 8 + \
 						 MEMCOMP_WRITEBACK_DRAIN_DEADBAND)
 /*
  * What a recovered node keeps, so transient pressure cannot accumulate into
@@ -405,7 +405,7 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  * the split, and it is the only one to change if the pool should keep more or
  * less.
  */
-#define MEMCOMP_WRITEBACK_LEVEL_PERMILLE		150
+#define MEMCOMP_WRITEBACK_LEVEL_PERMILLE		60
 /*
  * The gate in front of all of that: how much uncompressed memory the pool
  * holds, in permille of total RAM, before writeback runs at all.
@@ -435,10 +435,10 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  * about 2.7:1 the pool's footprint reaches a quarter of RAM before the
  * entries reach two thirds, and the gate opens on that instead.
  */
-#define MEMCOMP_WRITEBACK_GATE_START_PERMILLE	667
-#define MEMCOMP_WRITEBACK_GATE_STOP_PERMILLE	600
-#define MEMCOMP_WRITEBACK_GATE_FP_START_PERMILLE	250
-#define MEMCOMP_WRITEBACK_GATE_FP_STOP_PERMILLE	200
+#define MEMCOMP_WRITEBACK_GATE_START_PERMILLE	80
+#define MEMCOMP_WRITEBACK_GATE_STOP_PERMILLE	60
+#define MEMCOMP_WRITEBACK_GATE_FP_START_PERMILLE	80
+#define MEMCOMP_WRITEBACK_GATE_FP_STOP_PERMILLE	60
 /*
  * Pace the off-reclaim drain so it interleaves with whatever the device is
  * doing instead of monopolising the storage right after a workload exits.
@@ -3656,7 +3656,7 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	 */
 	if (!staging && current_is_kswapd() &&
 	    smp_load_acquire(&memcomp_comp_workers_ready)) {
-		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(crypto_comp_tfm(ctx->tfm)), 0, 0);
+		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(ctx->tfm), 0, 0);
 		if (!IS_ERR(kswapd_tfm)) {
 			kswapd_dst = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
 					     GFP_KERNEL);
