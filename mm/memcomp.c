@@ -830,6 +830,8 @@ static unsigned long memcomp_writeback_carry[MAX_NUMNODES];
 static unsigned long memcomp_writeback_budget[MAX_NUMNODES];
 /* Level gate latch, see MEMCOMP_WRITEBACK_GATE_START_PERMILLE. */
 static atomic_t memcomp_writeback_gate_open = ATOMIC_INIT(0);
+/* Keep memcomp swap writeback off until the swapcache lifecycle is fixed. */
+static bool memcomp_writeback_enabled;
 
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 /* Keep debug-only selection diagnostics off a globally contended cacheline. */
@@ -1851,6 +1853,11 @@ static unsigned long
 memcomp_writeback_gate_values(bool *open, unsigned long in_pool,
 			      u64 pool_bytes, unsigned long total_pages)
 {
+	if (!memcomp_writeback_enabled) {
+		*open = false;
+		return 0;
+	}
+
 	u64 total_bytes = (u64)total_pages << PAGE_SHIFT;
 	unsigned long start, stop;
 	u64 fp_start, fp_stop;
