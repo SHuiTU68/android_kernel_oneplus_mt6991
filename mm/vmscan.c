@@ -1508,6 +1508,16 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 	BUG_ON(mapping != folio_mapping(folio));
 
 	trace_android_vh_remove_mapping(mapping, folio, reclaimed);
+	if (unlikely(!folio_test_swapcache(folio) && !mapping->host)) {
+		/*
+		 * memcomp writeback can leave a folio with the swap
+		 * address_space mapping after PG_swapcache was cleared.
+		 * Refuse to free it instead of dereferencing a NULL
+		 * mapping->host; reclaim will skip it.
+		 */
+		WARN_ON_ONCE(1);
+		return 0;
+	}
 	if (!folio_test_swapcache(folio))
 		spin_lock(&mapping->host->i_lock);
 	xa_lock_irq(&mapping->i_pages);
