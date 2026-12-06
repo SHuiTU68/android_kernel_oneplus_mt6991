@@ -3656,7 +3656,7 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	 */
 	if (!staging && current_is_kswapd() &&
 	    smp_load_acquire(&memcomp_comp_workers_ready)) {
-		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(ctx->tfm), 0, 0);
+		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(crypto_comp_tfm(ctx->tfm)), 0, 0);
 		if (!IS_ERR(kswapd_tfm)) {
 			kswapd_dst = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
 					     GFP_KERNEL);
