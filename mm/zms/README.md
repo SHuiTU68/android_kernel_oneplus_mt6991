@@ -1,21 +1,24 @@
-# ZMS kernel skeleton
+# ZMS + HDDC kernel skeleton
 
-这是 ZMS 的**内核态骨架**，对应 `../zms/zms.py` 的四硬问题模型。它只实现：
+这是 ZMS 的内核态骨架，以及自研的 **HDDC**（alias/delta 相似性压缩层）。结构对应 `../zms/zms.py` 的四硬问题模型。
 
-- 4 KiB block 格式（与用户态模型相同的 header/entry/CRC）；
-- `zms_store` / `zms_flush` / `zms_load`；
-- `ops->commit` + `zms_recover` 的 journal 语义；
-- `zms_gc` 回收无 live slot 的 block；
-- `zms_async_write` 的有界 workqueue 队列。
+HDDC 语义：
 
-它**没有**接 memcomp、没有注册 block device、没有 writeback、没有真实闪存 I/O；也尚未在 6.6 内核树里编译过。
+- 完全相同的压缩流 → `alias` slot，不新增 block；
+- 相同长度、足够长公共前后缀的流 → `delta` slot（prefix + 字面 middle + suffix）；
+- alias/delta slot **只驻留内存**，不写 ZMS；
+- alias/delta 存在时 pin 住 raw base，base 不能 evict；
+- 资源不足/校验失败回退 raw；
+- 重启后 HDDC 转换 slot 丢失，raw base 仍可恢复。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `zms.h` | wire format、handle、ops、公开 API |
+| `zms.h` | wire format、handle、ops、公开 ZMS API |
 | `zms.c` | block 打包/校验、journal、recover、GC、async |
+| `hddc.h` | HDDC 公开 API、slot 类型 |
+| `hddc.c` | alias/delta 构建、pin、重建、回退 |
 | `zms_test.c` | KUnit：存储/读取、CRC、commit 失败、recover、GC |
 | `Kconfig` / `Makefile` | `CONFIG_ZMS`、`CONFIG_ZMS_KUNIT_TEST` |
 
@@ -41,26 +44,24 @@ scripts/config --enable ZMS_KUNIT_TEST
 make ... kunit
 ```
 
-注意：`zms_test.c` 依赖 KUnit；正式内核可以只开 `CONFIG_ZMS`。
+## 四个硬问题
 
-## 四个硬问题在这份骨架里的位置
-
-1. **base pinning**：C 骨架目前只支持 raw；`ZMS_F_ALIAS`/`ZMS_F_DELTA` 是保留位。用户态模型的 `evict→promote` 还没搬过来；下一步是在 `zms_evict` 里按 `refs` 提升。
-2. **崩溃一致性**：`zms_flush_locked()` 先 `write_block()` 再 `ops->commit()`；`zms_recover()` 用 `ops->read_commit()` 丢弃没有 commit 的块。`ops->commit` 必须真正持久化（barrier/fsync/journal），骨架只定义接口。
-3. **GC**：`zms_gc()` 回收没有 live slot 的已分配 block，并 `commit(id, 0)` 使恢复时不再复活；**还没有**在原 block 内做 partial 合并/重写 live 对象。
-4. **I/O**：`zms_async_write()` 是 `WQ_UNBOUND` 有界队列（`ZMS_ASYNC_MAX=8`），满队列返回 `-EBUSY`；但 `zms_store` 仍是同步写。接 memcomp 时要改成一页一次提交 + 完成回调，不能在 direct reclaim 持 `ctx->lock` 等。
+1. **base pinning**：HDDC 的 raw slot 有 `refs`，alias/delta 创建时 `refs++`；`hddc_evict()` 在 `refs != 0` 时返回 `-EBUSY`，不静默丢 base。没有做“promote 后 evict”，当前策略是 pin 住。
+2. **崩溃一致性**：`zms_flush_locked()` 先 `write_block()` 再 `ops->commit()`；`zms_recover()` 用 `ops->read_commit()` 丢弃没有 commit 的块。HDDC slot 是内存态，重启后自然消失；`ops->commit` 必须真正持久化。
+3. **GC**：`zms_gc()` 回收没有 live slot 的已分配 block，并 `commit(id, 0)`；**还没有** partial block 合并/重写 live 对象。
+4. **I/O**：`zms_async_write()` 是有界 `WQ_UNBOUND` 队列（`ZMS_ASYNC_MAX=8`），满队列返回 `-EBUSY`；`zms_store` 仍是同步写。接 memcomp 时要改成一页一次提交 + 完成回调，不能在 direct reclaim 持 `ctx->lock` 等。
 
 ## 已知限制
 
 - `zms_load()` 持 `dev->lock` 做 block I/O，真实内核需要改成“查表拿 handle → 放锁 → I/O → 校验 generation”；
-- `zms_recover()` 会重建 slot 表，但真实 memcomp 的 obj_id 映射需要和 memcomp token 对齐；
+- `zms_recover()` 重建 raw slot，但 HDDC 的 alias/delta 不落盘，重启后不会恢复；
 - GC 只回收整块，不压缩 live 对象；
 - 没有坏块重试、写放大预算、寿命统计；
-- 没有 extent，单对象上限 `ZMS_DATA_CAP`（3840B）。
+- 单对象上限 `ZMS_DATA_CAP`（3840B）；
+- HDDC 只支持“同长度” delta，不做跨长度/多 base delta。
 
-## 下一步
+## 状态
 
-1. 在 6.6 树里编译 KUnit，确认 `struct zms_block_hdr` 32B、`zms_entry` 14B、`ZMS_DATA_OFF` 256；
-2. 把用户态 `evict→promote` 和 `journal commit` 语义逐条对照；
-3. 接 `memcomp_backing_ops` 的显式测试入口，不自动回写；
-4. 最后才讨论 kswapd/writeback 接入。
+- `zms3`：`mm/zms` 已编进内核，日志有 `CC mm/zms/zms.o`；
+- `hddc1/hddc2`：HDDC 接入构建，待编译结果；
+- 未接 memcomp、未注册 block device、未做真实闪存 I/O。

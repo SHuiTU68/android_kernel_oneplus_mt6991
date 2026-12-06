@@ -5,21 +5,23 @@
  * The raw representation lives in ZMS.  HDDC adds two memory-only slot
  * kinds:
  *   - alias: the compressed stream is byte-identical to a raw base;
- *   - delta: same length, large common prefix/suffix, literal middle.
+ *   - delta: similar to a raw base, possibly with a different length.
  *
- * A raw base is pinned while aliases/deltas reference it.  HDDC never writes
- * alias/delta slots to ZMS, so a crash/reboot simply loses them and leaves
- * the raw bases intact.  That matches the design rule "converted slots are
- * memory-only".
+ * A raw base is pinned while aliases/deltas reference it.  hddc_evict()
+ * promotes those slots to independent raw ZMS objects before dropping the
+ * base, so the base is never silently lost.  HDDC never writes alias/delta
+ * slots to ZMS; a crash/reboot loses them and leaves raw bases intact.
  */
 #include <linux/crc32.h>
+#include <linux/debugfs.h>
 #include <linux/kernel.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "hddc.h"
 
 #define HDDC_DELTA_MAGIC	0x48444443	/* "HDDC" */
-#define HDDC_DELTA_HDR_LEN	12
+#define HDDC_DELTA_HDR_LEN	16
 #define HDDC_MIN_PREFIX		64
 #define HDDC_MIN_SUFFIX		32
 #define HDDC_MIN_SAVING		64
@@ -28,6 +30,8 @@ struct hddc_delta_hdr {
 	__le16	prefix;
 	__le16	suffix;
 	__le16	middle;
+	__le16	base_len;
+	__le16	out_len;
 	__le16	reserved;
 	__le32	crc;
 } __packed;
@@ -86,7 +90,8 @@ static void hddc_free_slot(struct hddc_slot *s)
 	memset(s, 0, sizeof(*s));
 }
 
-static struct hddc_slot *hddc_find_raw(struct hddc_dev *hdev, u32 len, u32 crc)
+static struct hddc_slot *hddc_find_raw_exact(struct hddc_dev *hdev, u32 len,
+					     u32 crc)
 {
 	u32 i;
 
@@ -101,29 +106,55 @@ static struct hddc_slot *hddc_find_raw(struct hddc_dev *hdev, u32 len, u32 crc)
 	return NULL;
 }
 
-static int hddc_build_delta(const u8 *base, const u8 *data, u16 len,
+static u32 hddc_alloc_obj_id(struct hddc_dev *hdev)
+{
+	u32 i;
+
+	for (i = 0; i < hdev->max_slots * 4; i++) {
+		u32 id = hdev->next_obj_id++;
+
+		if (!id)
+			continue;
+		if (!hddc_find(hdev, id))
+			return id;
+	}
+	return 0;
+}
+
+static void hddc_delta_score(const u8 *base, u16 base_len,
+			     const u8 *data, u16 len,
+			     u16 *out_prefix, u16 *out_suffix)
+{
+	u16 prefix = 0, suffix = 0;
+	u16 limit = min(base_len, len);
+
+	while (prefix < limit && base[prefix] == data[prefix])
+		prefix++;
+	while (suffix < limit - prefix &&
+	       base[base_len - 1 - suffix] == data[len - 1 - suffix])
+		suffix++;
+	*out_prefix = prefix;
+	*out_suffix = suffix;
+}
+
+static int hddc_build_delta(const u8 *base, u16 base_len,
+			    const u8 *data, u16 len,
 			    u8 **out, u16 *out_len)
 {
 	struct hddc_delta_hdr *dh;
-	u16 prefix = 0, suffix = 0, middle;
+	u16 prefix, suffix, middle;
 	u8 *buf;
 	u32 crc;
 
-	if (len < HDDC_MIN_PREFIX + HDDC_MIN_SUFFIX + 1)
+	if (len < 2 || base_len < 2)
 		return -EINVAL;
 
-	while (prefix < len && base[prefix] == data[prefix])
-		prefix++;
-	while (suffix < len - prefix &&
-	       base[len - 1 - suffix] == data[len - 1 - suffix])
-		suffix++;
-
+	hddc_delta_score(base, base_len, data, len, &prefix, &suffix);
 	if (prefix < HDDC_MIN_PREFIX || suffix < HDDC_MIN_SUFFIX)
 		return -EINVAL;
 
 	middle = len - prefix - suffix;
-	if (middle > len ||
-	    HDDC_DELTA_HDR_LEN + middle + HDDC_MIN_SAVING >= len)
+	if (HDDC_DELTA_HDR_LEN + middle + HDDC_MIN_SAVING >= len)
 		return -EINVAL;
 
 	buf = kmalloc(HDDC_DELTA_HDR_LEN + middle, GFP_NOFS);
@@ -134,6 +165,8 @@ static int hddc_build_delta(const u8 *base, const u8 *data, u16 len,
 	dh->prefix = cpu_to_le16(prefix);
 	dh->suffix = cpu_to_le16(suffix);
 	dh->middle = cpu_to_le16(middle);
+	dh->base_len = cpu_to_le16(base_len);
+	dh->out_len = cpu_to_le16(len);
 	dh->reserved = 0;
 	crc = hddc_crc(data, len);
 	dh->crc = cpu_to_le32(crc);
@@ -149,7 +182,7 @@ static int hddc_apply_delta(const u8 *base, u16 base_len,
 			    u8 *out, u16 out_len)
 {
 	struct hddc_delta_hdr *dh = (struct hddc_delta_hdr *)delta;
-	u16 prefix, suffix, middle;
+	u16 prefix, suffix, middle, hdr_base_len, hdr_out_len;
 	const u8 *mid;
 
 	if (delta_len < HDDC_DELTA_HDR_LEN)
@@ -158,12 +191,14 @@ static int hddc_apply_delta(const u8 *base, u16 base_len,
 	prefix = le16_to_cpu(dh->prefix);
 	suffix = le16_to_cpu(dh->suffix);
 	middle = le16_to_cpu(dh->middle);
+	hdr_base_len = le16_to_cpu(dh->base_len);
+	hdr_out_len = le16_to_cpu(dh->out_len);
 	mid = delta + HDDC_DELTA_HDR_LEN;
 
-	if (prefix > base_len || suffix > base_len - prefix ||
+	if (hdr_base_len != base_len || hdr_out_len != out_len ||
+	    prefix > base_len || suffix > base_len - prefix ||
 	    middle != delta_len - HDDC_DELTA_HDR_LEN ||
-	    prefix + middle + suffix != out_len ||
-	    out_len != base_len)
+	    prefix + middle + suffix != out_len)
 		return -EBADMSG;
 
 	memcpy(out, base, prefix);
@@ -176,13 +211,128 @@ static int hddc_apply_delta(const u8 *base, u16 base_len,
 	return 0;
 }
 
+static int hddc_load_locked(struct hddc_dev *hdev, u32 obj_id,
+			    void *buf, size_t len)
+{
+	struct hddc_slot *s, *base;
+	u8 *base_buf = NULL;
+	int ret;
+
+	s = hddc_find(hdev, obj_id);
+	if (!s)
+		return -ENOENT;
+	if (len < s->len)
+		return -E2BIG;
+
+	if (s->kind == HDDC_RAW) {
+		ret = zms_load(hdev->zms, obj_id, buf, len);
+		if (!ret && hddc_crc(buf, s->len) != s->crc)
+			ret = -EBADMSG;
+		return ret;
+	}
+
+	base = hddc_find(hdev, s->base_id);
+	if (!base || base->kind != HDDC_RAW)
+		return -ENOENT;
+
+	base_buf = kmalloc(base->len, GFP_NOFS);
+	if (!base_buf)
+		return -ENOMEM;
+	ret = zms_load(hdev->zms, base->obj_id, base_buf, base->len);
+	if (ret)
+		goto out;
+
+	if (s->kind == HDDC_ALIAS) {
+		if (base->len != s->len ||
+		    hddc_crc(base_buf, base->len) != s->crc) {
+			ret = -EBADMSG;
+			goto out;
+		}
+		memcpy(buf, base_buf, s->len);
+		atomic64_inc(&hdev->stats.alias_loads);
+		ret = 0;
+		goto out;
+	}
+
+	ret = hddc_apply_delta(base_buf, base->len, s->delta, s->delta_len,
+			       buf, s->len);
+	if (!ret)
+		atomic64_inc(&hdev->stats.delta_loads);
+out:
+	kfree(base_buf);
+	return ret;
+}
+
+/*
+ * Turn every alias/delta that depends on @base into an independent raw ZMS
+ * object, then drop @base if nothing references it.  Called with hdev->lock.
+ */
+static int hddc_promote_base_locked(struct hddc_dev *hdev,
+				    struct hddc_slot *base)
+{
+	u8 *buf;
+	u32 i;
+	int ret = 0;
+
+	buf = kmalloc(base->len, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+
+	for (i = 0; i < hdev->max_slots; i++) {
+		struct hddc_slot *s = &hdev->slots[i];
+		u32 new_id;
+
+		if (!s->live || s->kind == HDDC_RAW ||
+		    s->base_id != base->obj_id)
+			continue;
+
+		ret = hddc_load_locked(hdev, s->obj_id, buf, s->len);
+		if (ret)
+			break;
+
+		new_id = hddc_alloc_obj_id(hdev);
+		if (!new_id) {
+			ret = -ENOSPC;
+			break;
+		}
+		ret = zms_store(hdev->zms, new_id, buf, s->len);
+		if (ret)
+			break;
+		ret = zms_flush(hdev->zms);
+		if (ret) {
+			zms_evict(hdev->zms, new_id);
+			break;
+		}
+
+		s->kind = HDDC_RAW;
+		s->obj_id = new_id;
+		s->base_id = 0;
+		kvfree(s->delta);
+		s->delta = NULL;
+		s->delta_len = 0;
+		base->refs--;
+		atomic64_inc(&hdev->stats.promotions);
+	}
+
+	if (!base->refs) {
+		int err = zms_evict(hdev->zms, base->obj_id);
+
+		if (!err)
+			hddc_free_slot(base);
+		else if (!ret)
+			ret = err;
+	}
+
+	kfree(buf);
+	return ret;
+}
+
 int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 {
-	struct hddc_slot *base, *s;
-	u8 *base_buf = NULL;
-	u8 *delta = NULL;
-	u16 delta_len = 0;
-	u32 crc;
+	struct hddc_slot *base = NULL, *best = NULL, *s;
+	u8 *base_buf = NULL, *delta = NULL;
+	u16 delta_len = 0, best_prefix = 0, best_suffix = 0;
+	u32 crc, i;
 	int ret;
 
 	if (!hdev || !data || !len || len > ZMS_DATA_CAP)
@@ -196,7 +346,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	}
 
 	crc = hddc_crc(data, len);
-	base = hddc_find_raw(hdev, (u16)len, crc);
+	base = hddc_find_raw_exact(hdev, (u16)len, crc);
 	if (base) {
 		base_buf = kmalloc(base->len, GFP_NOFS);
 		if (!base_buf) {
@@ -217,13 +367,45 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 			s->len = (u16)len;
 			s->crc = crc;
 			base->refs++;
+			atomic64_inc(&hdev->stats.alias_stores);
 			ret = 0;
 			goto out;
 		}
 	}
 
-	if (base && base->len == len) {
-		ret = hddc_build_delta(base_buf, data, (u16)len,
+	/* Find the raw base that gives the largest prefix+suffix. */
+	for (i = 0; i < hdev->max_slots; i++) {
+		struct hddc_slot *cand = &hdev->slots[i];
+		u16 prefix, suffix;
+
+		if (!cand->live || cand->kind != HDDC_RAW)
+			continue;
+		if (!base_buf) {
+			base_buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
+			if (!base_buf) {
+				ret = -ENOMEM;
+				goto out;
+			}
+		}
+		ret = zms_load(hdev->zms, cand->obj_id, base_buf, cand->len);
+		if (ret)
+			continue;
+		hddc_delta_score(base_buf, cand->len, data, (u16)len,
+				 &prefix, &suffix);
+		if (prefix < HDDC_MIN_PREFIX || suffix < HDDC_MIN_SUFFIX)
+			continue;
+		if (!best || prefix + suffix > best_prefix + best_suffix) {
+			best = cand;
+			best_prefix = prefix;
+			best_suffix = suffix;
+		}
+	}
+
+	if (best) {
+		ret = zms_load(hdev->zms, best->obj_id, base_buf, best->len);
+		if (ret)
+			goto out;
+		ret = hddc_build_delta(base_buf, best->len, data, (u16)len,
 				       &delta, &delta_len);
 		if (!ret) {
 			s = hddc_alloc_slot(hdev, obj_id);
@@ -232,26 +414,25 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 				goto out;
 			}
 			s->kind = HDDC_DELTA;
-			s->base_id = base->obj_id;
+			s->base_id = best->obj_id;
 			s->len = (u16)len;
 			s->crc = crc;
 			s->delta = delta;
 			s->delta_len = delta_len;
-			delta = NULL;	/* owned by slot */
-			base->refs++;
+			delta = NULL;
+			best->refs++;
+			atomic64_inc(&hdev->stats.delta_stores);
+			atomic64_add(delta_len, &hdev->stats.delta_bytes);
 			ret = 0;
 			goto out;
 		}
+		atomic64_inc(&hdev->stats.fallbacks);
 	}
 
 	ret = zms_store(hdev->zms, obj_id, data, len);
 	if (ret)
 		goto out;
-	/*
-	 * Make the raw base loadable before publishing a slot for it.  ZMS may
-	 * otherwise keep it in the pending batch, and an immediate alias/delta
-	 * load would see -ENOENT.
-	 */
+	/* Make the raw base loadable before publishing the HDDC slot. */
 	ret = zms_flush(hdev->zms);
 	if (ret) {
 		zms_evict(hdev->zms, obj_id);
@@ -267,6 +448,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	s->kind = HDDC_RAW;
 	s->len = (u16)len;
 	s->crc = crc;
+	atomic64_inc(&hdev->stats.raw_stores);
 	ret = 0;
 
 out:
@@ -278,62 +460,12 @@ out:
 
 int hddc_load(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len)
 {
-	struct hddc_slot *s, *base;
-	u8 *base_buf = NULL;
-	u8 *delta = NULL;
 	int ret;
 
 	if (!hdev || !buf)
 		return -EINVAL;
-
 	mutex_lock(&hdev->lock);
-	s = hddc_find(hdev, obj_id);
-	if (!s) {
-		ret = -ENOENT;
-		goto out;
-	}
-	if (len < s->len) {
-		ret = -E2BIG;
-		goto out;
-	}
-
-	if (s->kind == HDDC_RAW) {
-		ret = zms_load(hdev->zms, obj_id, buf, len);
-		if (!ret && hddc_crc(buf, s->len) != s->crc)
-			ret = -EBADMSG;
-		goto out;
-	}
-
-	base = hddc_find(hdev, s->base_id);
-	if (!base || base->kind != HDDC_RAW) {
-		ret = -ENOENT;
-		goto out;
-	}
-	base_buf = kmalloc(base->len, GFP_NOFS);
-	if (!base_buf) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	ret = zms_load(hdev->zms, base->obj_id, base_buf, base->len);
-	if (ret)
-		goto out;
-
-	if (s->kind == HDDC_ALIAS) {
-		if (base->len != s->len || hddc_crc(base_buf, base->len) != s->crc) {
-			ret = -EBADMSG;
-			goto out;
-		}
-		memcpy(buf, base_buf, s->len);
-		ret = 0;
-		goto out;
-	}
-
-	delta = s->delta;
-	ret = hddc_apply_delta(base_buf, base->len, delta, s->delta_len,
-			       buf, s->len);
-
-out:
-	kfree(base_buf);
+	ret = hddc_load_locked(hdev, obj_id, buf, len);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -362,8 +494,9 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 	}
 
 	if (s->refs) {
-		/* Base pinning: never drop a base that still has HDDC users. */
-		ret = -EBUSY;
+		ret = hddc_promote_base_locked(hdev, s);
+		if (ret)
+			atomic64_inc(&hdev->stats.evict_busy);
 		goto out;
 	}
 
@@ -376,6 +509,25 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_DEBUG_FS
+static int hddc_stats_show(struct seq_file *m, void *v)
+{
+	struct hddc_dev *hdev = m->private;
+
+	seq_printf(m, "raw_stores %lld\n", atomic64_read(&hdev->stats.raw_stores));
+	seq_printf(m, "alias_stores %lld\n", atomic64_read(&hdev->stats.alias_stores));
+	seq_printf(m, "delta_stores %lld\n", atomic64_read(&hdev->stats.delta_stores));
+	seq_printf(m, "fallbacks %lld\n", atomic64_read(&hdev->stats.fallbacks));
+	seq_printf(m, "promotions %lld\n", atomic64_read(&hdev->stats.promotions));
+	seq_printf(m, "alias_loads %lld\n", atomic64_read(&hdev->stats.alias_loads));
+	seq_printf(m, "delta_loads %lld\n", atomic64_read(&hdev->stats.delta_loads));
+	seq_printf(m, "delta_bytes %lld\n", atomic64_read(&hdev->stats.delta_bytes));
+	seq_printf(m, "evict_busy %lld\n", atomic64_read(&hdev->stats.evict_busy));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hddc_stats);
+#endif
+
 int hddc_init(struct hddc_dev *hdev, struct zms_dev *zms, u32 max_slots)
 {
 	if (!hdev || !zms || !max_slots)
@@ -384,9 +536,17 @@ int hddc_init(struct hddc_dev *hdev, struct zms_dev *zms, u32 max_slots)
 	mutex_init(&hdev->lock);
 	hdev->zms = zms;
 	hdev->max_slots = max_slots;
+	hdev->next_obj_id = 1;
 	hdev->slots = kvcalloc(max_slots, sizeof(*hdev->slots), GFP_KERNEL);
 	if (!hdev->slots)
 		return -ENOMEM;
+
+#ifdef CONFIG_DEBUG_FS
+	hdev->debugfs_dir = debugfs_create_dir("hddc", NULL);
+	if (!IS_ERR_OR_NULL(hdev->debugfs_dir))
+		debugfs_create_file("stats", 0444, hdev->debugfs_dir, hdev,
+				    &hddc_stats_fops);
+#endif
 	return 0;
 }
 
@@ -396,6 +556,9 @@ void hddc_destroy(struct hddc_dev *hdev)
 
 	if (!hdev)
 		return;
+#ifdef CONFIG_DEBUG_FS
+	debugfs_remove_recursive(hdev->debugfs_dir);
+#endif
 	for (i = 0; i < hdev->max_slots; i++)
 		kvfree(hdev->slots[i].delta);
 	kvfree(hdev->slots);
