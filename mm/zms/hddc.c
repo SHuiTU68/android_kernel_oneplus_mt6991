@@ -47,6 +47,7 @@ struct hddc_slot {
 	u32		pins;		/* explicit production pins */
 	u64		lru;		/* reclaim age, larger = newer */
 	u32		crc;
+	u32		meta_crc;
 	u16		len;
 	u8		*delta;		/* HDDC_DELTA only, memory-only */
 	u16		delta_len;
@@ -64,15 +65,15 @@ static u32 hddc_meta_crc(const struct hddc_slot *s)
 {
 	u32 crc = ~0U;
 
-	crc = crc32_le(crc, &s->live, sizeof(s->live));
-	crc = crc32_le(crc, &s->kind, sizeof(s->kind));
-	crc = crc32_le(crc, &s->obj_id, sizeof(s->obj_id));
-	crc = crc32_le(crc, &s->base_id, sizeof(s->base_id));
-	crc = crc32_le(crc, &s->refs, sizeof(s->refs));
-	crc = crc32_le(crc, &s->pins, sizeof(s->pins));
-	crc = crc32_le(crc, &s->lru, sizeof(s->lru));
-	crc = crc32_le(crc, &s->len, sizeof(s->len));
-	crc = crc32_le(crc, &s->delta_len, sizeof(s->delta_len));
+	crc = crc32_le(crc, (const u8 *)&s->live, sizeof(s->live));
+	crc = crc32_le(crc, (const u8 *)&s->kind, sizeof(s->kind));
+	crc = crc32_le(crc, (const u8 *)&s->obj_id, sizeof(s->obj_id));
+	crc = crc32_le(crc, (const u8 *)&s->base_id, sizeof(s->base_id));
+	crc = crc32_le(crc, (const u8 *)&s->refs, sizeof(s->refs));
+	crc = crc32_le(crc, (const u8 *)&s->pins, sizeof(s->pins));
+	crc = crc32_le(crc, (const u8 *)&s->lru, sizeof(s->lru));
+	crc = crc32_le(crc, (const u8 *)&s->len, sizeof(s->len));
+	crc = crc32_le(crc, (const u8 *)&s->delta_len, sizeof(s->delta_len));
 	return crc;
 }
 
