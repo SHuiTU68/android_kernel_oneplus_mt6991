@@ -3927,16 +3927,16 @@ static void memcomp_drop_swapcache_folio(struct folio *folio, bool dirty)
 	if (folio_test_swapcache(folio)) {
 		folio_wait_writeback(folio);
 		/*
-		 * A swapin folio that was already put on the LRU by
-		 * __read_swap_cache_async() must not be deleted from the
-		 * swap cache here: delete_from_swap_cache() clears
-		 * PG_swapcache but leaves the folio on the LRU, and the
-		 * next reclaim then calls __remove_mapping() with a NULL
-		 * mapping->host.  Leave it to reclaim, which deletes it
-		 * under the page lock with the swapcache flag still set.
+		 * Do not drop the swapcache reference just because we own
+		 * the folio lock: reclaim may have isolated the folio and
+		 * be about to use its mapping, and clearing PG_swapcache
+		 * here would leave a swap address_space mapping in place
+		 * for __remove_mapping() to dereference.  folio_free_swap()
+		 * freezes the refcount and only deletes the cache entry when
+		 * this is the last non-swapcache reference; otherwise it
+		 * leaves the folio to reclaim.
 		 */
-		if (!folio_test_lru(folio))
-			delete_from_swap_cache(folio);
+		folio_free_swap(folio);
 	}
 	folio_unlock(folio);
 	folio_put(folio);
