@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * KUnit tests for HDDC alias/delta/promote logic.
+ * KUnit tests for HDDC alias/delta slots, cross-length deltas, multi-base
+ * selection and promote-on-evict.  Backing store is a tiny memory array.
  */
 #include <kunit/test.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "hddc.h"
 
-#define HDDC_TEST_BLOCKS	64
-#define HDDC_TEST_SLOTS		64
+#define HDDC_TEST_BLOCKS 64
 
 struct hddc_test_be {
-	void *block[HDDC_TEST_BLOCKS];
-	u32 commit[HDDC_TEST_BLOCKS];
-};
-
-struct hddc_test_ctx {
-	struct hddc_test_be be;
-	struct zms_dev zms;
-	struct hddc_dev hdev;
+	void	*block[HDDC_TEST_BLOCKS];
+	u32	commit[HDDC_TEST_BLOCKS];
 };
 
 static int hddc_test_read(void *ctx, u32 id, void *buf, size_t len)
@@ -73,137 +67,173 @@ static const struct zms_backing_ops hddc_test_ops = {
 	.read_commit = hddc_test_read_commit,
 };
 
-static void hddc_test_fill(u8 *buf, size_t len, u32 seed)
+static int hddc_test_setup(struct kunit *test, struct hddc_test_be **out_be,
+			   struct zms_dev **out_zms, struct hddc_dev **out_hddc)
 {
-	size_t i;
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	int ret;
 
-	for (i = 0; i < len; i++) {
-		seed = seed * 1664525U + 1013904223U;
-		buf[i] = (u8)(seed >> 24);
-	}
-}
-
-static int hddc_test_init(struct kunit *test)
-{
-	struct hddc_test_ctx *ctx;
-
-	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	be = kunit_kzalloc(test, sizeof(*be), GFP_KERNEL);
+	zms = kunit_kzalloc(test, sizeof(*zms), GFP_KERNEL);
+	hddc = kunit_kzalloc(test, sizeof(*hddc), GFP_KERNEL);
+	if (!be || !zms || !hddc)
 		return -ENOMEM;
-	KUNIT_ASSERT_EQ(test, zms_init(&ctx->zms, &hddc_test_ops, &ctx->be,
-				       HDDC_TEST_BLOCKS, HDDC_TEST_SLOTS, 4), 0);
-	KUNIT_ASSERT_EQ(test, hddc_init(&ctx->hdev, &ctx->zms,
-					HDDC_TEST_SLOTS), 0);
-	test->priv = ctx;
+
+	ret = zms_init(zms, &hddc_test_ops, be, HDDC_TEST_BLOCKS,
+		       HDDC_TEST_BLOCKS, 4);
+	if (ret)
+		return ret;
+	ret = hddc_init(hddc, zms, HDDC_TEST_BLOCKS);
+	if (ret) {
+		zms_destroy(zms);
+		return ret;
+	}
+
+	*out_be = be;
+	*out_zms = zms;
+	*out_hddc = hddc;
 	return 0;
 }
 
-static void hddc_test_exit(struct kunit *test)
+static void hddc_test_teardown(struct zms_dev *zms, struct hddc_dev *hddc)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u32 i;
-
-	if (!ctx)
-		return;
-	hddc_destroy(&ctx->hdev);
-	zms_destroy(&ctx->zms);
-	for (i = 0; i < HDDC_TEST_BLOCKS; i++)
-		kfree(ctx->be.block[i]);
+	hddc_destroy(hddc);
+	zms_destroy(zms);
 }
 
-static void hddc_test_raw_roundtrip(struct kunit *test)
+static void hddc_raw_roundtrip(struct kunit *test)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u8 in[512], out[512];
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 data[512], out[512];
+	int i;
 
-	hddc_test_fill(in, sizeof(in), 1);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 1, in, sizeof(in)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_load(&ctx->hdev, 1, out, sizeof(out)), 0);
-	KUNIT_EXPECT_EQ(test, memcmp(in, out, sizeof(in)), 0);
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 7 + 3;
+
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 1, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(data)), 0);
+
+	hddc_test_teardown(zms, hddc);
 }
 
-static void hddc_test_alias(struct kunit *test)
+static void hddc_alias_dedup(struct kunit *test)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u8 in[512], out[512];
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 data[256], out[256];
+	int i;
 
-	hddc_test_fill(in, sizeof(in), 2);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 1, in, sizeof(in)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 2, in, sizeof(in)), 0);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&ctx->hdev.stats.alias_stores), 1);
-	KUNIT_ASSERT_EQ(test, hddc_load(&ctx->hdev, 2, out, sizeof(out)), 0);
-	KUNIT_EXPECT_EQ(test, memcmp(in, out, sizeof(in)), 0);
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 13 + 1;
+
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 2, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&hddc->stats.alias_stores), 1);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 2, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(data)), 0);
+
+	hddc_test_teardown(zms, hddc);
 }
 
-static void hddc_test_cross_length_delta(struct kunit *test)
+static void hddc_cross_length_delta(struct kunit *test)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u8 base[1024], data[900], out[900], middle[100];
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 base[1024], data[900], out[900];
+	int i;
 
-	hddc_test_fill(base, sizeof(base), 3);
-	hddc_test_fill(middle, sizeof(middle), 4);
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(base); i++)
+		base[i] = i * 5 + 1;
+
+	/* 700-byte prefix, 100-byte literal middle, 100-byte suffix. */
 	memcpy(data, base, 700);
-	memcpy(data + 700, middle, sizeof(middle));
+	memset(data + 700, 0x5a, 100);
+	data[799] = base[923] ^ 0xff;
 	memcpy(data + 800, base + 924, 100);
 
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 1, base, sizeof(base)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 2, data, sizeof(data)), 0);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&ctx->hdev.stats.delta_stores), 1);
-	KUNIT_ASSERT_EQ(test, hddc_load(&ctx->hdev, 2, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, base, sizeof(base)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 2, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&hddc->stats.delta_stores), 1);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 2, out, sizeof(out)), 0);
 	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(data)), 0);
+
+	hddc_test_teardown(zms, hddc);
 }
 
-static void hddc_test_multi_base(struct kunit *test)
+static void hddc_multi_base_delta(struct kunit *test)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u8 a[1024], b[1024], data[900], out[900], middle[100];
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 base1[512], base2[512], data[480], out[480];
+	int i;
 
-	hddc_test_fill(a, sizeof(a), 5);
-	hddc_test_fill(b, sizeof(b), 6);
-	hddc_test_fill(middle, sizeof(middle), 7);
-	memcpy(data, b, 700);
-	memcpy(data + 700, middle, sizeof(middle));
-	memcpy(data + 800, b + 924, 100);
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(base1); i++) {
+		base1[i] = i * 3 + 7;
+		base2[i] = i * 11 + 5;
+	}
 
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 1, a, sizeof(a)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 2, b, sizeof(b)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 3, data, sizeof(data)), 0);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&ctx->hdev.stats.delta_stores), 1);
-	KUNIT_ASSERT_EQ(test, hddc_load(&ctx->hdev, 3, out, sizeof(out)), 0);
+	memcpy(data, base2, 400);
+	memcpy(data + 400, base2 + 432, 80);
+
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, base1, sizeof(base1)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 2, base2, sizeof(base2)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 3, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&hddc->stats.delta_stores), 1);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 3, out, sizeof(out)), 0);
 	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(data)), 0);
+
+	hddc_test_teardown(zms, hddc);
 }
 
-static void hddc_test_promote_on_evict(struct kunit *test)
+static void hddc_promote_on_evict(struct kunit *test)
 {
-	struct hddc_test_ctx *ctx = test->priv;
-	u8 base[512], out[512];
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 data[256], out[256];
+	int i;
 
-	hddc_test_fill(base, sizeof(base), 8);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 1, base, sizeof(base)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_store(&ctx->hdev, 2, base, sizeof(base)), 0);
-	KUNIT_ASSERT_EQ(test, hddc_evict(&ctx->hdev, 1), 0);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&ctx->hdev.stats.promotions), 1);
-	KUNIT_ASSERT_EQ(test, hddc_load(&ctx->hdev, 2, out, sizeof(out)), 0);
-	KUNIT_EXPECT_EQ(test, memcmp(base, out, sizeof(base)), 0);
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 17 + 9;
+
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 2, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_evict(hddc, 1), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&hddc->stats.promotions), 1);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 2, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 1, out, sizeof(out)), -ENOENT);
+
+	hddc_test_teardown(zms, hddc);
 }
 
 static struct kunit_case hddc_test_cases[] = {
-	KUNIT_CASE(hddc_test_raw_roundtrip),
-	KUNIT_CASE(hddc_test_alias),
-	KUNIT_CASE(hddc_test_cross_length_delta),
-	KUNIT_CASE(hddc_test_multi_base),
-	KUNIT_CASE(hddc_test_promote_on_evict),
+	KUNIT_CASE(hddc_raw_roundtrip),
+	KUNIT_CASE(hddc_alias_dedup),
+	KUNIT_CASE(hddc_cross_length_delta),
+	KUNIT_CASE(hddc_multi_base_delta),
+	KUNIT_CASE(hddc_promote_on_evict),
 	{}
 };
 
 static struct kunit_suite hddc_test_suite = {
-	.name = "zms_hddc_test",
-	.init = hddc_test_init,
-	.exit = hddc_test_exit,
+	.name = "zms_hddc",
 	.test_cases = hddc_test_cases,
 };
-
 kunit_test_suite(hddc_test_suite);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("KUnit tests for HDDC alias/delta/promote");
+MODULE_DESCRIPTION("KUnit tests for HDDC");

@@ -235,7 +235,7 @@ static int hddc_load_locked(struct hddc_dev *hdev, u32 obj_id,
 	if (!base || base->kind != HDDC_RAW)
 		return -ENOENT;
 
-	base_buf = kmalloc(base->len, GFP_NOFS);
+	base_buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
 	if (!base_buf)
 		return -ENOMEM;
 	ret = zms_load(hdev->zms, base->obj_id, base_buf, base->len);
@@ -348,7 +348,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	crc = hddc_crc(data, len);
 	base = hddc_find_raw_exact(hdev, (u16)len, crc);
 	if (base) {
-		base_buf = kmalloc(base->len, GFP_NOFS);
+		base_buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
 		if (!base_buf) {
 			ret = -ENOMEM;
 			goto out;
