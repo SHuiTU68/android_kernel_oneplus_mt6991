@@ -274,7 +274,7 @@ static int hddc_promote_base_locked(struct hddc_dev *hdev,
 	u32 i;
 	int ret = 0;
 
-	buf = kmalloc(base->len, GFP_NOFS);
+	buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
 	if (!buf)
 		return -ENOMEM;
 
