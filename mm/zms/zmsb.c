@@ -34,6 +34,8 @@ struct zmsb_dev {
 	struct gendisk		*disk;
 	u8			*store;
 	unsigned long		*committed;
+	u32			*map;
+	u32			next_id;
 	u32			max_blocks;
 };
 
@@ -95,9 +97,23 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 			    const void *src)
 {
 	size_t clen = 0;
+	u32 new_id, old_id;
+	int ret;
 
-	return hddc_compress_store(&dev->hddc, block_id, src,
-				   ZMSB_BLOCK_SIZE, "zstd", &clen);
+	if (block_id >= dev->max_blocks)
+		return -EINVAL;
+
+	new_id = dev->next_id++;
+	ret = hddc_compress_store(&dev->hddc, new_id, src,
+				  ZMSB_BLOCK_SIZE, "zstd", &clen);
+	if (ret)
+		return ret;
+
+	old_id = dev->map[block_id];
+	dev->map[block_id] = new_id;
+	if (old_id)
+		hddc_evict(&dev->hddc, old_id);
+	return 0;
 }
 
 static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
@@ -106,13 +122,23 @@ static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
 	void *cbuf;
 	size_t clen = 0;
 	unsigned int dlen = ZMSB_BLOCK_SIZE;
+	u32 obj_id;
 	int ret;
+
+	if (block_id >= dev->max_blocks)
+		return -EINVAL;
+
+	obj_id = dev->map[block_id];
+	if (!obj_id) {
+		memset(dst, 0, ZMSB_BLOCK_SIZE);
+		return 0;
+	}
 
 	cbuf = kmalloc(ZMS_DATA_CAP, GFP_NOIO);
 	if (!cbuf)
 		return -ENOMEM;
 
-	ret = hddc_load_len(&dev->hddc, block_id, cbuf, ZMS_DATA_CAP, &clen);
+	ret = hddc_load_len(&dev->hddc, obj_id, cbuf, ZMS_DATA_CAP, &clen);
 	if (ret)
 		goto out;
 
@@ -216,7 +242,9 @@ static int __init zmsb_init(void)
 
 	dev->store = vzalloc((size_t)max_blocks * ZMSB_BLOCK_SIZE);
 	dev->committed = bitmap_zalloc(max_blocks, GFP_KERNEL);
-	if (!dev->store || !dev->committed) {
+	dev->map = vzalloc((size_t)max_blocks * sizeof(*dev->map));
+	dev->next_id = max_blocks + 1;
+	if (!dev->store || !dev->committed || !dev->map) {
 		ret = -ENOMEM;
 		goto err_free;
 	}
@@ -274,6 +302,7 @@ err_zms:
 	zms_destroy(&dev->zms);
 err_free:
 	bitmap_free(dev->committed);
+	vfree(dev->map);
 	vfree(dev->store);
 	kfree(dev);
 	return ret;
@@ -291,6 +320,7 @@ static void __exit zmsb_exit(void)
 	hddc_destroy(&dev->hddc);
 	zms_destroy(&dev->zms);
 	bitmap_free(dev->committed);
+	vfree(dev->map);
 	vfree(dev->store);
 	kfree(dev);
 	zmsb = NULL;
