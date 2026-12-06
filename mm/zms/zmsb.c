@@ -13,6 +13,7 @@
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/crypto.h>
+#include <linux/debugfs.h>
 #include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -42,6 +43,12 @@ struct zmsb_dev {
 static unsigned int zmsb_mb = 512;
 module_param(zmsb_mb, uint, 0444);
 MODULE_PARM_DESC(zmsb_mb, "capacity in MiB (0 disables the device)");
+
+static bool zmsb_auto;
+module_param(zmsb_auto, bool, 0644);
+MODULE_PARM_DESC(zmsb_auto, "register the block device at boot (default: off for debug)");
+
+static struct dentry *zmsb_dir;
 
 static int zmsb_read_block(void *ctx, u32 block_id, void *buf, size_t len)
 {
@@ -222,12 +229,14 @@ static const struct block_device_operations zmsb_fops = {
 
 static struct zmsb_dev *zmsb;
 
-static int __init zmsb_init(void)
+static int zmsb_probe(void)
 {
 	struct zmsb_dev *dev;
 	u32 max_blocks;
 	int ret;
 
+	if (zmsb)
+		return -EBUSY;
 	if (!zmsb_mb)
 		return 0;
 
@@ -312,6 +321,8 @@ static void __exit zmsb_exit(void)
 {
 	struct zmsb_dev *dev = zmsb;
 
+	if (zmsb_dir)
+		debugfs_remove_recursive(zmsb_dir);
 	if (!dev)
 		return;
 	del_gendisk(dev->disk);
@@ -324,6 +335,34 @@ static void __exit zmsb_exit(void)
 	vfree(dev->store);
 	kfree(dev);
 	zmsb = NULL;
+}
+
+static ssize_t zmsb_start_write(struct file *file, const char __user *buf,
+				  size_t len, loff_t *off)
+{
+	int ret;
+
+	if (zmsb)
+		return -EBUSY;
+	ret = zmsb_probe();
+	return ret ? ret : len;
+}
+
+static const struct file_operations zmsb_start_fops = {
+	.write = zmsb_start_write,
+	.llseek = no_llseek,
+};
+
+static int __init zmsb_init(void)
+{
+	zmsb_dir = debugfs_create_dir("zmsb", NULL);
+	if (!zmsb_auto) {
+		debugfs_create_file("start", 0200, zmsb_dir, NULL,
+				    &zmsb_start_fops);
+		pr_info("zmsb: auto=0, write 1 to /sys/kernel/debug/zmsb/start\n");
+		return 0;
+	}
+	return zmsb_probe();
 }
 
 module_init(zmsb_init);
