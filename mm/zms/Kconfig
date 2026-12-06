@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 config ZMS
 	bool "ZMS compressed backing block store (reference skeleton)"
+	depends on BLOCK
 	help
 	  Experimental 4 KiB backing block store for already-compressed streams.
 	  This skeleton implements the block format, journaled commit, recovery
