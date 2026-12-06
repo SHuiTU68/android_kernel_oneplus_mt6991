@@ -280,7 +280,6 @@ static int hddc_promote_base_locked(struct hddc_dev *hdev,
 
 	for (i = 0; i < hdev->max_slots; i++) {
 		struct hddc_slot *s = &hdev->slots[i];
-		u32 new_id;
 
 		if (!s->live || s->kind == HDDC_RAW ||
 		    s->base_id != base->obj_id)
@@ -290,22 +289,21 @@ static int hddc_promote_base_locked(struct hddc_dev *hdev,
 		if (ret)
 			break;
 
-		new_id = hddc_alloc_obj_id(hdev);
-		if (!new_id) {
-			ret = -ENOSPC;
-			break;
-		}
-		ret = zms_store(hdev->zms, new_id, buf, s->len);
+		/*
+		 * Keep the HDDC object id stable.  The alias/delta slot was
+		 * never stored in ZMS under this id, so we can promote it in
+		 * place; changing obj_id would make the caller's handle stale.
+		 */
+		ret = zms_store(hdev->zms, s->obj_id, buf, s->len);
 		if (ret)
 			break;
 		ret = zms_flush(hdev->zms);
 		if (ret) {
-			zms_evict(hdev->zms, new_id);
+			zms_evict(hdev->zms, s->obj_id);
 			break;
 		}
 
 		s->kind = HDDC_RAW;
-		s->obj_id = new_id;
 		s->base_id = 0;
 		kvfree(s->delta);
 		s->delta = NULL;
