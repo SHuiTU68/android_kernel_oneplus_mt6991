@@ -150,7 +150,7 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 		struct bvec_iter iter;
 
 		bio_for_each_segment(bv, bio, iter) {
-			sector_t sec = bio->bi_iter.bi_sector + iter.bi_sector;
+			sector_t sec = iter.bi_sector;
 			u32 block_id;
 			void *p;
 			int ret;
@@ -249,6 +249,11 @@ static int __init zmsb_init(void)
 	dev->disk->minors = 1;
 	dev->disk->fops = &zmsb_fops;
 	dev->disk->private_data = dev;
+	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
+	blk_queue_logical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
+	blk_queue_physical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
+	blk_queue_io_min(dev->disk->queue, ZMSB_BLOCK_SIZE);
+	blk_queue_flag_set(QUEUE_FLAG_NONROT, dev->disk->queue);
 	strscpy(dev->disk->disk_name, ZMSB_NAME, DISK_NAME_LEN);
 	set_capacity(dev->disk, (sector_t)max_blocks * ZMSB_SECTORS);
 	ret = add_disk(dev->disk);
