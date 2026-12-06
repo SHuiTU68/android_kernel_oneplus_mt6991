@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_ZMS)		+= zms.o
+obj-$(CONFIG_ZMS_KUNIT_TEST)	+= zms_test.o

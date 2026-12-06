@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+config ZMS
+	bool "ZMS compressed backing block store (reference skeleton)"
+	help
+	  Experimental 4 KiB backing block store for already-compressed streams.
+	  This skeleton implements the block format, journaled commit, recovery
+	  and an async write queue.  It does not hook into memcomp or writeback.
+
+	  Say N unless you are developing the ZMS backend.
+
+config ZMS_KUNIT_TEST
+	bool "KUnit tests for ZMS"
+	depends on ZMS=y && KUNIT
+	help
+	  KUnit smoke tests for block format, CRC, commit failure, recovery and
+	  garbage collection.

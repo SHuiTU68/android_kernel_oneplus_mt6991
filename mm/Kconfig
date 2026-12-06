@@ -1434,4 +1434,6 @@ config LOCK_MM_AND_FIND_VMA
 
 source "mm/damon/Kconfig"
 
+source "mm/zms/Kconfig"
+
 endmenu
