@@ -374,6 +374,16 @@ int zms_load(struct zms_dev *dev, u32 obj_id, void *buf, size_t len)
 			ret = -EBADMSG;
 			break;
 		}
+		/*
+		 * The entry hash is covered by the block CRC, but the payload
+		 * itself is not: detect bit rot / partial writes before handing
+		 * corrupted bytes back to the caller.
+		 */
+		if (crc32(0, zms_data(block) + slot->h.offset,
+			  slot->h.length) != slot->h.crc) {
+			ret = -EBADMSG;
+			break;
+		}
 		memcpy(buf, zms_data(block) + slot->h.offset, slot->h.length);
 		ret = 0;
 		break;
