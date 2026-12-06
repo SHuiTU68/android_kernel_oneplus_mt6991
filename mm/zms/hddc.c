@@ -21,6 +21,7 @@
 #include <linux/string.h>
 #include <crypto/algapi.h>
 #include "hddc.h"
+#include "kcompressd.h"
 
 #define HDDC_DELTA_MAGIC	0x48444443	/* "HDDC" */
 #define HDDC_DELTA_HDR_LEN	16
@@ -719,10 +720,42 @@ int hddc_reclaim(struct hddc_dev *hdev, u32 max_evict)
 	return count;
 }
 
+static int hddc_crypto_compress(const void *page, size_t page_len,
+				const char *alg, void *buf, unsigned int *out_len)
+{
+	struct kcompressd_job job = {
+		.alg = alg,
+		.src = page,
+		.len = page_len,
+		.dst = buf,
+		.dst_len = ZMS_DATA_CAP,
+	};
+	struct crypto_comp *tfm;
+	unsigned int len = ZMS_DATA_CAP;
+	int ret;
+
+	ret = kcompressd_submit(&job, 1000);
+	if (!ret) {
+		*out_len = job.out_len;
+		return 0;
+	}
+	if (ret != -EBUSY && ret != -ETIMEDOUT)
+		return ret;
+
+	tfm = crypto_alloc_comp(alg, 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+
+	ret = crypto_comp_compress(tfm, page, page_len, buf, &len);
+	crypto_free_comp(tfm);
+	if (!ret)
+		*out_len = len;
+	return ret;
+}
+
 int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
 			size_t page_len, const char *alg, size_t *clen)
 {
-	struct crypto_comp *tfm;
 	unsigned int out_len = ZMS_DATA_CAP;
 	void *buf;
 	int ret;
@@ -734,14 +767,7 @@ int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
 	if (!buf)
 		return -ENOMEM;
 
-	tfm = crypto_alloc_comp(alg, 0, 0);
-	if (IS_ERR(tfm)) {
-		ret = PTR_ERR(tfm);
-		goto out_buf;
-	}
-
-	ret = crypto_comp_compress(tfm, page, page_len, buf, &out_len);
-	crypto_free_comp(tfm);
+	ret = hddc_crypto_compress(page, page_len, alg, buf, &out_len);
 	if (ret)
 		goto out_buf;
 
