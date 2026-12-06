@@ -220,12 +220,66 @@ static void hddc_promote_on_evict(struct kunit *test)
 	hddc_test_teardown(zms, hddc);
 }
 
+static void hddc_pin_blocks_reclaim(struct kunit *test)
+{
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 data[256], out[256];
+	int i;
+
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 19 + 5;
+
+	KUNIT_EXPECT_EQ(test, hddc_store(hddc, 1, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_pin(hddc, 1), 0);
+	KUNIT_EXPECT_EQ(test, hddc_reclaim(hddc, 1), -EBUSY);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 1, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(data, out, sizeof(out)), 0);
+	KUNIT_EXPECT_EQ(test, hddc_unpin(hddc, 1), 0);
+	KUNIT_EXPECT_EQ(test, hddc_reclaim(hddc, 1), 1);
+	KUNIT_EXPECT_EQ(test, hddc_load(hddc, 1, out, sizeof(out)), -ENOENT);
+
+	hddc_test_teardown(zms, hddc);
+}
+
+static void hddc_compress_alias_zstd(struct kunit *test)
+{
+	struct hddc_test_be *be;
+	struct zms_dev *zms;
+	struct hddc_dev *hddc;
+	u8 page[PAGE_SIZE];
+	size_t clen;
+	int i, ret;
+
+	KUNIT_ASSERT_EQ(test, hddc_test_setup(test, &be, &zms, &hddc), 0);
+	for (i = 0; i < sizeof(page); i++)
+		page[i] = (i % 251) * 3;
+
+	ret = hddc_compress_store(hddc, 1, page, sizeof(page), "zstd", &clen);
+	if (ret == -ENOENT) {
+		kunit_skip(test, "zstd compressor unavailable");
+		hddc_test_teardown(zms, hddc);
+		return;
+	}
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_LT(test, clen, sizeof(page));
+	KUNIT_EXPECT_EQ(test, hddc_compress_store(hddc, 2, page, sizeof(page),
+						  "zstd", &clen), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&hddc->stats.alias_stores), 1);
+
+	hddc_test_teardown(zms, hddc);
+}
+
 static struct kunit_case hddc_test_cases[] = {
 	KUNIT_CASE(hddc_raw_roundtrip),
 	KUNIT_CASE(hddc_alias_dedup),
 	KUNIT_CASE(hddc_cross_length_delta),
 	KUNIT_CASE(hddc_multi_base_delta),
 	KUNIT_CASE(hddc_promote_on_evict),
+	KUNIT_CASE(hddc_pin_blocks_reclaim),
+	KUNIT_CASE(hddc_compress_alias_zstd),
 	{}
 };
 

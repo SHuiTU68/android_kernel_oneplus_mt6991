@@ -13,11 +13,13 @@
  * slots to ZMS; a crash/reboot loses them and leaves raw bases intact.
  */
 #include <linux/crc32.h>
+#include <linux/crypto.h>
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <crypto/algapi.h>
 #include "hddc.h"
 
 #define HDDC_DELTA_MAGIC	0x48444443	/* "HDDC" */
@@ -42,6 +44,8 @@ struct hddc_slot {
 	u32		obj_id;
 	u32		base_id;	/* raw base for alias/delta */
 	u32		refs;		/* aliases/deltas pinning this raw base */
+	u32		pins;		/* explicit production pins */
+	u64		lru;		/* reclaim age, larger = newer */
 	u32		crc;
 	u16		len;
 	u8		*delta;		/* HDDC_DELTA only, memory-only */
@@ -79,9 +83,15 @@ static struct hddc_slot *hddc_alloc_slot(struct hddc_dev *hdev, u32 obj_id)
 		memset(s, 0, sizeof(*s));
 		s->live = true;
 		s->obj_id = obj_id;
+		s->lru = ++hdev->lru_seq;
 		return s;
 	}
 	return NULL;
+}
+
+static void hddc_touch(struct hddc_dev *hdev, struct hddc_slot *s)
+{
+	s->lru = ++hdev->lru_seq;
 }
 
 static void hddc_free_slot(struct hddc_slot *s)
@@ -365,6 +375,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 			s->len = (u16)len;
 			s->crc = crc;
 			base->refs++;
+			hddc_touch(hdev, base);
 			atomic64_inc(&hdev->stats.alias_stores);
 			ret = 0;
 			goto out;
@@ -419,6 +430,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 			s->delta_len = delta_len;
 			delta = NULL;
 			best->refs++;
+			hddc_touch(hdev, best);
 			atomic64_inc(&hdev->stats.delta_stores);
 			atomic64_add(delta_len, &hdev->stats.delta_bytes);
 			ret = 0;
@@ -491,6 +503,11 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 		goto out;
 	}
 
+	if (s->pins) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	if (s->refs) {
 		ret = hddc_promote_base_locked(hdev, s);
 		if (ret)
@@ -504,6 +521,141 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 
 out:
 	mutex_unlock(&hdev->lock);
+	return ret;
+}
+
+int hddc_pin(struct hddc_dev *hdev, u32 obj_id)
+{
+	struct hddc_slot *s;
+	int ret = 0;
+
+	if (!hdev)
+		return -EINVAL;
+	mutex_lock(&hdev->lock);
+	s = hddc_find(hdev, obj_id);
+	if (!s || s->kind != HDDC_RAW) {
+		ret = -EINVAL;
+		goto out;
+	}
+	s->pins++;
+	hddc_touch(hdev, s);
+	atomic64_inc(&hdev->stats.pins);
+out:
+	mutex_unlock(&hdev->lock);
+	return ret;
+}
+
+int hddc_unpin(struct hddc_dev *hdev, u32 obj_id)
+{
+	struct hddc_slot *s;
+	int ret = 0;
+
+	if (!hdev)
+		return -EINVAL;
+	mutex_lock(&hdev->lock);
+	s = hddc_find(hdev, obj_id);
+	if (!s || s->kind != HDDC_RAW || !s->pins) {
+		ret = -EINVAL;
+		goto out;
+	}
+	s->pins--;
+out:
+	mutex_unlock(&hdev->lock);
+	return ret;
+}
+
+/*
+ * Evict the oldest unpinned raw bases.  A base with aliases/deltas is
+ * promoted first; this may itself drop the base, so do not touch @victim
+ * after hddc_promote_base_locked() succeeds.
+ */
+int hddc_reclaim(struct hddc_dev *hdev, u32 max_evict)
+{
+	struct hddc_slot *victim;
+	u32 count = 0;
+	int ret = 0;
+
+	if (!hdev || !max_evict)
+		return -EINVAL;
+
+	mutex_lock(&hdev->lock);
+	while (count < max_evict) {
+		u32 i;
+
+		victim = NULL;
+		for (i = 0; i < hdev->max_slots; i++) {
+			struct hddc_slot *s = &hdev->slots[i];
+
+			if (!s->live || s->kind != HDDC_RAW || s->pins)
+				continue;
+			if (!victim || s->lru < victim->lru)
+				victim = s;
+		}
+		if (!victim)
+			break;
+
+		if (victim->refs) {
+			ret = hddc_promote_base_locked(hdev, victim);
+			if (ret)
+				break;
+			if (victim->live)
+				break;
+			count++;
+			continue;
+		}
+
+		ret = zms_evict(hdev->zms, victim->obj_id);
+		if (ret)
+			break;
+		hddc_free_slot(victim);
+		count++;
+	}
+	mutex_unlock(&hdev->lock);
+
+	atomic64_add(count, &hdev->stats.reclaims);
+	if (!count) {
+		atomic64_inc(&hdev->stats.reclaim_busy);
+		return -EBUSY;
+	}
+	return count;
+}
+
+int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
+			size_t page_len, const char *alg, size_t *clen)
+{
+	struct crypto_comp *tfm;
+	unsigned int out_len = ZMS_DATA_CAP;
+	void *buf;
+	int ret;
+
+	if (!hdev || !page || !page_len || !alg)
+		return -EINVAL;
+
+	buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+
+	tfm = crypto_alloc_comp(alg, 0, 0);
+	if (IS_ERR(tfm)) {
+		ret = PTR_ERR(tfm);
+		goto out_buf;
+	}
+
+	ret = crypto_comp_compress(tfm, page, page_len, buf, &out_len);
+	crypto_free_comp(tfm);
+	if (ret)
+		goto out_buf;
+
+	if (out_len > ZMS_DATA_CAP) {
+		ret = -E2BIG;
+		goto out_buf;
+	}
+
+	ret = hddc_store(hdev, obj_id, buf, out_len);
+	if (!ret && clen)
+		*clen = out_len;
+out_buf:
+	kfree(buf);
 	return ret;
 }
 
@@ -521,6 +673,9 @@ static int hddc_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "delta_loads %lld\n", atomic64_read(&hdev->stats.delta_loads));
 	seq_printf(m, "delta_bytes %lld\n", atomic64_read(&hdev->stats.delta_bytes));
 	seq_printf(m, "evict_busy %lld\n", atomic64_read(&hdev->stats.evict_busy));
+	seq_printf(m, "pins %lld\n", atomic64_read(&hdev->stats.pins));
+	seq_printf(m, "reclaims %lld\n", atomic64_read(&hdev->stats.reclaims));
+	seq_printf(m, "reclaim_busy %lld\n", atomic64_read(&hdev->stats.reclaim_busy));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(hddc_stats);
