@@ -551,18 +551,29 @@ out:
 	return ret;
 }
 
-int hddc_load(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len)
+int hddc_load_len(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len,
+		     size_t *out_len)
 {
+	struct hddc_slot *s;
 	int ret;
 
 	if (!hdev || !buf)
 		return -EINVAL;
 	mutex_lock(&hdev->lock);
 	ret = hddc_load_locked(hdev, obj_id, buf, len);
-	hddc_seal_all(hdev);
+	if (!ret) {
+		s = hddc_find(hdev, obj_id);
+		if (s && out_len)
+			*out_len = s->len;
+	}
 	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
+}
+
+int hddc_load(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len)
+{
+	return hddc_load_len(hdev, obj_id, buf, len, NULL);
 }
 
 int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
