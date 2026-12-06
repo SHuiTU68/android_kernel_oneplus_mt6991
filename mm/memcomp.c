@@ -140,6 +140,11 @@ static bool memcomp_payload_is_zstd(const void *src, unsigned int len)
  * sleepable, the caller compresses inline exactly as before.
  */
 #define MEMCOMP_NR_COMP_WORKERS	2
+/* Bound queued work so direct reclaim cannot sit behind a long backlog. */
+#define MEMCOMP_COMP_QUEUE_MAX		8
+/* A direct-reclaim offload slower than this throttles later stores on the CPU. */
+#define MEMCOMP_DIRECT_SLOW_NS		(5ULL * NSEC_PER_MSEC)
+#define MEMCOMP_DIRECT_SKIP_JIFFIES	(HZ / 50)
 
 struct memcomp_comp_job {
 	struct list_head list;
@@ -158,6 +163,9 @@ static DECLARE_WAIT_QUEUE_HEAD(memcomp_comp_queue_wait);
 static struct task_struct *memcomp_comp_workers[MEMCOMP_NR_COMP_WORKERS];
 static bool memcomp_comp_workers_ready;
 static bool memcomp_comp_workers_stop;
+static unsigned int memcomp_comp_queue_len;
+static unsigned int memcomp_comp_busy;
+static DEFINE_PER_CPU(unsigned long, memcomp_direct_skip_until);
 
 static void memcomp_comp_finish_job(struct memcomp_comp_job *job, int ret)
 {
@@ -182,11 +190,16 @@ static int memcomp_comp_worker(void *arg)
 		job = list_first_entry(&memcomp_comp_queue,
 				       struct memcomp_comp_job, list);
 		list_del_init(&job->list);
+		memcomp_comp_queue_len--;
+		memcomp_comp_busy++;
 		spin_unlock(&memcomp_comp_queue_lock);
 
 		memcomp_comp_finish_job(job,
 			crypto_comp_compress(job->tfm, job->src, job->src_len,
 					     job->dst, job->dst_len));
+		spin_lock(&memcomp_comp_queue_lock);
+		memcomp_comp_busy--;
+		spin_unlock(&memcomp_comp_queue_lock);
 	}
 	return 0;
 }
@@ -233,6 +246,7 @@ static void memcomp_comp_workers_exit(void)
 	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
 	list_for_each_entry(job, &memcomp_comp_queue, list)
 		job->ret = -EIO;
+	memcomp_comp_queue_len = 0;
 	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
 	/* Fail the queued jobs so no submitter waits on a dead worker. */
 	while (!list_empty(&memcomp_comp_queue)) {
@@ -267,11 +281,22 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
 {
 	struct memcomp_comp_job job;
 	unsigned long flags;
+	unsigned long skip_until;
+	u64 start_ns;
+	int cpu = raw_smp_processor_id();
+	bool kswapd;
 
 	if (!smp_load_acquire(&memcomp_comp_workers_ready))
 		return false;
 	if (in_interrupt() || irqs_disabled())
 		return false;
+
+	kswapd = current_is_kswapd();
+	skip_until = READ_ONCE(per_cpu(memcomp_direct_skip_until, cpu));
+	if (!kswapd && time_before(jiffies, skip_until)) {
+		*ret = -EBUSY;
+		return true;
+	}
 
 	INIT_LIST_HEAD(&job.list);
 	job.tfm = tfm;
@@ -283,12 +308,37 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
 	init_completion(&job.done);
 
 	spin_lock_irqsave(&memcomp_comp_queue_lock, flags);
+	if (kswapd) {
+		/*
+		 * kswapd must never compress inline: keep every payload on the
+		 * worker queue, and skip the folio when the queue is full rather
+		 * than burning kswapd's CPU on a synchronous compression.
+		 */
+		if (memcomp_comp_queue_len >= MEMCOMP_COMP_QUEUE_MAX) {
+			spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+			*ret = -EBUSY;
+			return true;
+		}
+	} else if (memcomp_comp_queue_len + memcomp_comp_busy >=
+		   MEMCOMP_NR_COMP_WORKERS) {
+		/*
+		 * Direct reclaim must not queue behind work that is already
+		 * running: compress inline instead of waiting for a worker.
+		 */
+		spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
+		return false;
+	}
+	memcomp_comp_queue_len++;
 	list_add_tail(&job.list, &memcomp_comp_queue);
 	spin_unlock_irqrestore(&memcomp_comp_queue_lock, flags);
 	wake_up(&memcomp_comp_queue_wait);
 
+	start_ns = ktime_get_ns();
 	wait_for_completion(&job.done);
 	*ret = job.ret;
+	if (!kswapd && ktime_get_ns() - start_ns > MEMCOMP_DIRECT_SLOW_NS)
+		WRITE_ONCE(per_cpu(memcomp_direct_skip_until, cpu),
+			   jiffies + MEMCOMP_DIRECT_SKIP_JIFFIES);
 	return true;
 }
 #define MEMCOMP_MAX_BORROWED_COMP_CTXS 1
@@ -335,7 +385,7 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  */
 #define MEMCOMP_WRITEBACK_DRAIN_DEADBAND	MEMCOMP_WRITEBACK_DRAIN_STEP
 /* Ceiling sits a deadband above half, so the top of the ramp still grants half. */
-#define MEMCOMP_WRITEBACK_DRAIN_MAX		(MEMCOMP_WRITEBACK_FRAC_ONE / 2 + \
+#define MEMCOMP_WRITEBACK_DRAIN_MAX		(MEMCOMP_WRITEBACK_FRAC_ONE / 8 + \
 						 MEMCOMP_WRITEBACK_DRAIN_DEADBAND)
 /*
  * What a recovered node keeps, so transient pressure cannot accumulate into
@@ -355,7 +405,7 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  * the split, and it is the only one to change if the pool should keep more or
  * less.
  */
-#define MEMCOMP_WRITEBACK_LEVEL_PERMILLE		150
+#define MEMCOMP_WRITEBACK_LEVEL_PERMILLE		60
 /*
  * The gate in front of all of that: how much uncompressed memory the pool
  * holds, in permille of total RAM, before writeback runs at all.
@@ -385,10 +435,10 @@ static bool memcomp_comp_offload(struct crypto_comp *tfm,
  * about 2.7:1 the pool's footprint reaches a quarter of RAM before the
  * entries reach two thirds, and the gate opens on that instead.
  */
-#define MEMCOMP_WRITEBACK_GATE_START_PERMILLE	667
-#define MEMCOMP_WRITEBACK_GATE_STOP_PERMILLE	600
-#define MEMCOMP_WRITEBACK_GATE_FP_START_PERMILLE	250
-#define MEMCOMP_WRITEBACK_GATE_FP_STOP_PERMILLE	200
+#define MEMCOMP_WRITEBACK_GATE_START_PERMILLE	80
+#define MEMCOMP_WRITEBACK_GATE_STOP_PERMILLE	60
+#define MEMCOMP_WRITEBACK_GATE_FP_START_PERMILLE	80
+#define MEMCOMP_WRITEBACK_GATE_FP_STOP_PERMILLE	60
 /*
  * Pace the off-reclaim drain so it interleaves with whatever the device is
  * doing instead of monopolising the storage right after a workload exits.
@@ -3539,6 +3589,9 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	u8 target;
 	bool allow_slow;
 	void *dst;
+	struct crypto_comp *kswapd_tfm = NULL;
+	void *kswapd_dst = NULL;
+	bool kswapd_offloaded = false;
 	int ret;
 
 	lockdep_assert_held(&ctx->lock);
@@ -3594,6 +3647,30 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	if (staging)
 		preempt_disable();
 	compress_timing = memcomp_compress_timing_start(timing);
+	/*
+	 * A kswapd store can run while holding ctx->lock.  Waiting for a worker
+	 * under that mutex serialises every other store on the same memcg, and
+	 * the worker can itself need the compressor.  Give kswapd a private
+	 * compressor instance and destination buffer so the mutex can be
+	 * dropped while the worker (or the inline fallback) compresses.
+	 */
+	if (!staging && current_is_kswapd() &&
+	    smp_load_acquire(&memcomp_comp_workers_ready)) {
+		kswapd_tfm = crypto_alloc_comp(crypto_tfm_alg_name(crypto_comp_tfm(ctx->tfm)), 0, 0);
+		if (!IS_ERR(kswapd_tfm)) {
+			kswapd_dst = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
+					     GFP_KERNEL);
+			if (kswapd_dst) {
+				compressed = kswapd_dst;
+				kswapd_offloaded = true;
+			} else {
+				crypto_free_comp(kswapd_tfm);
+				kswapd_tfm = NULL;
+			}
+		} else {
+			kswapd_tfm = NULL;
+		}
+	}
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	ctx->kunit_compress_preempt_count = preempt_count();
 	ctx->kunit_compress_dst = compressed;
@@ -3601,14 +3678,28 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	ctx->kunit_compress_error = 0;
 	if (!ret)
 #endif
-		if (!memcomp_comp_offload(ctx->tfm, src, src_len, compressed,
+	if (kswapd_offloaded) {
+		mutex_unlock(&ctx->lock);
+		if (!memcomp_comp_offload(kswapd_tfm, src, src_len, compressed,
 					  &dst_len, &ret))
-			ret = crypto_comp_compress(ctx->tfm, src, src_len,
+			ret = crypto_comp_compress(kswapd_tfm, src, src_len,
 						   compressed, &dst_len);
+		mutex_lock(&ctx->lock);
+		crypto_free_comp(kswapd_tfm);
+		kswapd_tfm = NULL;
+	} else if (!memcomp_comp_offload(ctx->tfm, src, src_len, compressed,
+					  &dst_len, &ret)) {
+		ret = crypto_comp_compress(ctx->tfm, src, src_len,
+					   compressed, &dst_len);
+	}
 	ret = memcomp_compress_result(ret, &dst_len, src_len);
 	if (!ret)
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
 							huge_class_size);
+	if (ret) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
+	}
 	/* Nothing after this point is compression. */
 	compress_timing =
 		memcomp_compress_timing_end(timing, compress_timing);
@@ -3631,6 +3722,10 @@ have_payload:
 	if (ret) {
 		memcomp_debug_inc(&memcomp_compress_fail);
 		return ret;
+	}
+	if (kswapd_dst) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
 	}
 	if (raw_reason != MEMCOMP_RAW_NONE) {
 		if (raw_reason == MEMCOMP_RAW_HUGE_CLASS)
@@ -3660,6 +3755,8 @@ have_payload:
 	ret = memcomp_payload_zs_malloc(pool, dst_len, handle, allow_slow,
 					store);
 	if (ret) {
+		kfree(kswapd_dst);
+		kswapd_dst = NULL;
 		if (!allow_provisional_raw) {
 			memcomp_debug_inc(&memcomp_raw_reject_zs_fallback);
 			memcomp_ctx_timing_phase_end(timing, timing_start,
@@ -3694,6 +3791,8 @@ have_payload:
 	}
 	memcpy(dst, compressed, dst_len);
 	zs_unmap_object(pool, *handle);
+	kfree(kswapd_dst);
+	kswapd_dst = NULL;
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	/* Observe the supplied bytes only after the real object copy. */
 	if (precomp && compressed == precomp->buf && dst_len == precomp->len)
