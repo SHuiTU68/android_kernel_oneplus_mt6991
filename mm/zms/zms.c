@@ -670,7 +670,7 @@ static ssize_t zms_backend_show(struct file *f, char __user *ubuf,
 		len = scnprintf(buf, sizeof(buf), "%s %llu %u\n",
 				zms_bdev_path,
 				(unsigned long long)bdev_nr_bytes(zms_bdev),
-				zms_bdev->bd_block_size);
+				bdev_logical_block_size(zms_bdev));
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
 
