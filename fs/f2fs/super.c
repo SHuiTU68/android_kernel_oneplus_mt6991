@@ -2292,6 +2292,11 @@ static void default_options(struct f2fs_sb_info *sbi, bool remount)
 			F2FS_OPTION(sbi).discard_unit = DISCARD_UNIT_SECTION;
 		else
 			F2FS_OPTION(sbi).discard_unit = DISCARD_UNIT_BLOCK;
+
+		/* Prefer ATGC + merged background GC on non-zoned storage. */
+		if (!f2fs_sb_has_blkzoned(sbi))
+			set_opt(sbi, ATGC);
+		set_opt(sbi, GC_MERGE);
 	}
 
 	if (f2fs_sb_has_readonly(sbi))
