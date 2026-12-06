@@ -57,34 +57,113 @@ static u32 hddc_crc(const void *data, size_t len)
 	return crc32_le(~0U, data, len);
 }
 
-static struct hddc_slot *hddc_find(struct hddc_dev *hdev, u32 obj_id)
+
+static void hddc_free_slot(struct hddc_slot *s);
+
+static u32 hddc_meta_crc(const struct hddc_slot *s)
+{
+	u32 crc = ~0U;
+
+	crc = crc32_le(crc, &s->live, sizeof(s->live));
+	crc = crc32_le(crc, &s->kind, sizeof(s->kind));
+	crc = crc32_le(crc, &s->obj_id, sizeof(s->obj_id));
+	crc = crc32_le(crc, &s->base_id, sizeof(s->base_id));
+	crc = crc32_le(crc, &s->refs, sizeof(s->refs));
+	crc = crc32_le(crc, &s->pins, sizeof(s->pins));
+	crc = crc32_le(crc, &s->lru, sizeof(s->lru));
+	crc = crc32_le(crc, &s->len, sizeof(s->len));
+	crc = crc32_le(crc, &s->delta_len, sizeof(s->delta_len));
+	return crc;
+}
+
+static void hddc_slot_seal(struct hddc_slot *s)
+{
+	s->meta_crc = hddc_meta_crc(s);
+}
+
+static bool hddc_slot_valid(const struct hddc_slot *s)
+{
+	return s->meta_crc == hddc_meta_crc(s);
+}
+
+static void hddc_seal_all(struct hddc_dev *hdev)
 {
 	u32 i;
+
+	for (i = 0; i < hdev->max_slots * 2; i++)
+		if (hdev->slots[i].live)
+			hddc_slot_seal(&hdev->slots[i]);
+}
+
+static void hddc_demote_hot(struct hddc_dev *hdev)
+{
+	struct hddc_slot *oldest = NULL, *dst = NULL;
+	u32 i, j;
 
 	for (i = 0; i < hdev->max_slots; i++) {
 		struct hddc_slot *s = &hdev->slots[i];
 
-		if (s->live && s->obj_id == obj_id)
-			return s;
+		if (!s->live)
+			continue;
+		if (!oldest || s->lru < oldest->lru)
+			oldest = s;
+	}
+	if (!oldest)
+		return;
+	for (j = hdev->max_slots; j < hdev->max_slots * 2; j++) {
+		if (!hdev->slots[j].live) {
+			dst = &hdev->slots[j];
+			break;
+		}
+	}
+	if (!dst) {
+		hddc_free_slot(oldest);
+		return;
+	}
+	*dst = *oldest;
+	memset(oldest, 0, sizeof(*oldest));
+	hddc_slot_seal(dst);
+}
+
+
+static struct hddc_slot *hddc_find(struct hddc_dev *hdev, u32 obj_id)
+{
+	u32 i;
+
+	for (i = 0; i < hdev->max_slots * 2; i++) {
+		struct hddc_slot *s = &hdev->slots[i];
+
+		if (!s->live || s->obj_id != obj_id)
+			continue;
+		if (!hddc_slot_valid(s)) {
+			hddc_free_slot(s);
+			continue;
+		}
+		return s;
 	}
 	return NULL;
 }
 
 static struct hddc_slot *hddc_alloc_slot(struct hddc_dev *hdev, u32 obj_id)
 {
-	u32 i;
+	u32 i, pass;
 
-	for (i = 0; i < hdev->max_slots; i++) {
-		struct hddc_slot *s = &hdev->slots[i];
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < hdev->max_slots * 2; i++) {
+			struct hddc_slot *s = &hdev->slots[i];
 
-		if (s->live)
-			continue;
-		kvfree(s->delta);
-		memset(s, 0, sizeof(*s));
-		s->live = true;
-		s->obj_id = obj_id;
-		s->lru = ++hdev->lru_seq;
-		return s;
+			if (s->live)
+				continue;
+			kvfree(s->delta);
+			memset(s, 0, sizeof(*s));
+			s->live = true;
+			s->obj_id = obj_id;
+			s->lru = ++hdev->lru_seq;
+			hddc_slot_seal(s);
+			return s;
+		}
+		if (pass == 0)
+			hddc_demote_hot(hdev);
 	}
 	return NULL;
 }
@@ -92,6 +171,7 @@ static struct hddc_slot *hddc_alloc_slot(struct hddc_dev *hdev, u32 obj_id)
 static void hddc_touch(struct hddc_dev *hdev, struct hddc_slot *s)
 {
 	s->lru = ++hdev->lru_seq;
+	hddc_slot_seal(s);
 }
 
 static void hddc_free_slot(struct hddc_slot *s)
@@ -105,7 +185,7 @@ static struct hddc_slot *hddc_find_raw_exact(struct hddc_dev *hdev, u32 len,
 {
 	u32 i;
 
-	for (i = 0; i < hdev->max_slots; i++) {
+	for (i = 0; i < hdev->max_slots * 2; i++) {
 		struct hddc_slot *s = &hdev->slots[i];
 
 		if (!s->live || s->kind != HDDC_RAW)
@@ -288,7 +368,7 @@ static int hddc_promote_base_locked(struct hddc_dev *hdev,
 	if (!buf)
 		return -ENOMEM;
 
-	for (i = 0; i < hdev->max_slots; i++) {
+	for (i = 0; i < hdev->max_slots * 2; i++) {
 		struct hddc_slot *s = &hdev->slots[i];
 
 		if (!s->live || s->kind == HDDC_RAW ||
@@ -383,7 +463,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	}
 
 	/* Find the raw base that gives the largest prefix+suffix. */
-	for (i = 0; i < hdev->max_slots; i++) {
+	for (i = 0; i < hdev->max_slots * 2; i++) {
 		struct hddc_slot *cand = &hdev->slots[i];
 		u16 prefix, suffix;
 
@@ -462,8 +542,10 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	ret = 0;
 
 out:
+	hddc_seal_all(hdev);
 	kfree(base_buf);
 	kfree(delta);
+	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -476,6 +558,8 @@ int hddc_load(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len)
 		return -EINVAL;
 	mutex_lock(&hdev->lock);
 	ret = hddc_load_locked(hdev, obj_id, buf, len);
+	hddc_seal_all(hdev);
+	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -520,6 +604,7 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 		hddc_free_slot(s);
 
 out:
+	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -541,6 +626,7 @@ int hddc_pin(struct hddc_dev *hdev, u32 obj_id)
 	hddc_touch(hdev, s);
 	atomic64_inc(&hdev->stats.pins);
 out:
+	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -560,6 +646,7 @@ int hddc_unpin(struct hddc_dev *hdev, u32 obj_id)
 	}
 	s->pins--;
 out:
+	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -690,7 +777,7 @@ int hddc_init(struct hddc_dev *hdev, struct zms_dev *zms, u32 max_slots)
 	hdev->zms = zms;
 	hdev->max_slots = max_slots;
 	hdev->next_obj_id = 1;
-	hdev->slots = kvcalloc(max_slots, sizeof(*hdev->slots), GFP_KERNEL);
+	hdev->slots = kvcalloc(max_slots * 2, sizeof(*hdev->slots), GFP_KERNEL);
 	if (!hdev->slots)
 		return -ENOMEM;
 
@@ -712,7 +799,7 @@ void hddc_destroy(struct hddc_dev *hdev)
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(hdev->debugfs_dir);
 #endif
-	for (i = 0; i < hdev->max_slots; i++)
+	for (i = 0; i < hdev->max_slots * 2; i++)
 		kvfree(hdev->slots[i].delta);
 	kvfree(hdev->slots);
 	memset(hdev, 0, sizeof(*hdev));
