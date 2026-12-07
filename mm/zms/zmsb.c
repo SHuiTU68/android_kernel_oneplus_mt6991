@@ -283,7 +283,7 @@ static int zmsb_probe(void)
 	}
 	dev->disk->major = 0;
 	dev->disk->first_minor = 0;
-	dev->disk->minors = 1;
+	dev->disk->minors = 0;
 	dev->disk->fops = &zmsb_fops;
 	dev->disk->private_data = dev;
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
