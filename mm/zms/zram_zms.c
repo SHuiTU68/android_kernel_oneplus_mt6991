@@ -206,11 +206,6 @@ static void zmsb_do_rq(struct request *rq, struct zmsb_dev *dev)
 	struct bio *bio;
 	blk_status_t status = BLK_STS_OK;
 
-	if (!dev) {
-		blk_mq_end_request(rq, BLK_STS_IOERR);
-		return BLK_STS_OK;
-	}
-
 	unsigned int noio_flags = memalloc_noio_save();
 
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
