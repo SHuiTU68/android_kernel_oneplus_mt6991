@@ -220,41 +220,52 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 		struct bvec_iter iter;
 
 		bio_for_each_segment(bv, bio, iter) {
-			u32 off;
+			u32 done = 0;
 
-			if (bv.bv_len & (ZMSB_BLOCK_SIZE - 1)) {
-				status = BLK_STS_IOERR;
-				break;
-			}
-			for (off = 0; off < bv.bv_len; off += ZMSB_BLOCK_SIZE) {
-				sector_t sec = iter.bi_sector + (off >> SECTOR_SHIFT);
-				struct page *page = nth_page(bv.bv_page, off >> PAGE_SHIFT);
-				unsigned int poff = (bv.bv_offset + off) & ~PAGE_MASK;
-				u32 block_id;
+			while (done < bv.bv_len) {
+				sector_t sec = iter.bi_sector + (done >> SECTOR_SHIFT);
+				u32 block_id = (u32)(sec >> 3);
+				u32 boff = (sec & (ZMSB_SECTORS - 1)) << SECTOR_SHIFT;
+				u32 chunk = min_t(u32, bv.bv_len - done,
+						  ZMSB_BLOCK_SIZE - boff);
+				struct page *page = nth_page(bv.bv_page, done >> PAGE_SHIFT);
+				unsigned int poff = (bv.bv_offset + done) & ~PAGE_MASK;
+				bool write = op_is_write(req_op(rq));
 				void *p;
 				int ret;
 
-				if (sec & (ZMSB_SECTORS - 1)) {
-					status = BLK_STS_IOERR;
-					break;
-				}
-				block_id = (u32)(sec >> 3);
 				if (block_id >= dev->max_blocks) {
 					status = BLK_STS_IOERR;
 					break;
 				}
 
 				p = kmap_local_page(page) + poff;
-				if (op_is_write(req_op(rq)))
-					ret = zmsb_store_block(dev, block_id, p);
-				else
-					ret = zmsb_load_block(dev, block_id, p);
+				if (boff == 0 && chunk == ZMSB_BLOCK_SIZE) {
+					if (write)
+						ret = zmsb_store_block(dev, block_id, p);
+					else
+						ret = zmsb_load_block(dev, block_id, p);
+				} else {
+					/* loop/partition code may submit 512-byte units */
+					u8 *tmp = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
+
+					ret = tmp ? zmsb_load_block(dev, block_id, tmp)
+						  : -ENOMEM;
+					if (!ret && write) {
+						memcpy(tmp + boff, p, chunk);
+						ret = zmsb_store_block(dev, block_id, tmp);
+					} else if (!ret) {
+						memcpy(p, tmp + boff, chunk);
+					}
+					kfree(tmp);
+				}
 				kunmap_local(p);
 
 				if (ret) {
 					status = errno_to_blk_status(ret);
 					break;
 				}
+				done += chunk;
 			}
 			if (status != BLK_STS_OK)
 				break;
@@ -331,8 +342,14 @@ static int zmsb_probe(void)
 		ret = PTR_ERR(dev->disk);
 		goto err_tags;
 	}
-	/* Dynamic extended major: add_disk() assigns it, minors must be 0. */
-	dev->disk->minors = 0;
+	dev->major = register_blkdev(0, "zmsb");
+	if (dev->major <= 0) {
+		ret = dev->major ? dev->major : -EBUSY;
+		goto err_disk;
+	}
+	dev->disk->major = dev->major;
+	dev->disk->first_minor = 0;
+	dev->disk->minors = 1;
 	dev->disk->fops = &zmsb_fops;
 	dev->disk->private_data = dev;
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
@@ -352,6 +369,8 @@ static int zmsb_probe(void)
 
 err_disk:
 	put_disk(dev->disk);
+	if (dev->major > 0)
+		unregister_blkdev(dev->major, "zmsb");
 err_tags:
 	blk_mq_free_tag_set(&dev->tag_set);
 err_hddc:
@@ -381,6 +400,7 @@ static void __exit zmsb_exit(void)
 	if (!dev)
 		return;
 	del_gendisk(dev->disk);
+	unregister_blkdev(dev->major, "zmsb");
 	put_disk(dev->disk);
 	blk_mq_free_tag_set(&dev->tag_set);
 	hddc_destroy(&dev->hddc);
