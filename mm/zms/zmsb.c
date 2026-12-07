@@ -39,6 +39,7 @@ struct zmsb_dev {
 	u32			*map;
 	u8			**raw;
 	u32			next_id;
+	struct mutex		lock;
 	u32			max_blocks;
 	int			major;
 };
@@ -113,15 +114,18 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 	if (block_id >= dev->max_blocks)
 		return -EINVAL;
 
+	mutex_lock(&dev->lock);
 	new_id = dev->next_id++;
 	ret = hddc_compress_store(&dev->hddc, new_id, src,
 				  ZMSB_BLOCK_SIZE, "zstd", &clen);
 	if (ret && ret != -ENOMEM) {
-		pr_err_ratelimited("zmsb: store block %u failed %d, raw fallback\n", block_id, ret);
 		u8 *raw = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
 
-		if (!raw)
-			return -ENOMEM;
+		pr_err_ratelimited("zmsb: store block %u failed %d, raw fallback\n", block_id, ret);
+		if (!raw) {
+			ret = -ENOMEM;
+			goto out;
+		}
 		memcpy(raw, src, ZMSB_BLOCK_SIZE);
 		old_id = dev->map[block_id];
 		dev->map[block_id] = 0;
@@ -129,10 +133,11 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 			hddc_evict(&dev->hddc, old_id);
 		kvfree(dev->raw[block_id]);
 		dev->raw[block_id] = raw;
-		return 0;
+		ret = 0;
+		goto out;
 	}
 	if (ret)
-		return ret;
+		goto out;
 
 	old_id = dev->map[block_id];
 	dev->map[block_id] = new_id;
@@ -140,35 +145,41 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 	dev->raw[block_id] = NULL;
 	if (old_id)
 		hddc_evict(&dev->hddc, old_id);
-	return 0;
+	ret = 0;
+out:
+	mutex_unlock(&dev->lock);
+	return ret;
 }
 
 static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
 {
 	struct crypto_comp *tfm;
-	void *cbuf;
+	void *cbuf = NULL;
 	size_t clen = 0;
 	unsigned int dlen = ZMSB_BLOCK_SIZE;
 	u32 obj_id;
-	int ret;
+	int ret = 0;
 
 	if (block_id >= dev->max_blocks)
 		return -EINVAL;
 
+	mutex_lock(&dev->lock);
 	if (dev->raw[block_id]) {
 		memcpy(dst, dev->raw[block_id], ZMSB_BLOCK_SIZE);
-		return 0;
+		goto out;
 	}
 
 	obj_id = dev->map[block_id];
 	if (!obj_id) {
 		memset(dst, 0, ZMSB_BLOCK_SIZE);
-		return 0;
+		goto out;
 	}
 
 	cbuf = kmalloc(ZMS_DATA_CAP, GFP_NOIO);
-	if (!cbuf)
-		return -ENOMEM;
+	if (!cbuf) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	ret = hddc_load_len(&dev->hddc, obj_id, cbuf, ZMS_DATA_CAP, &clen);
 	if (ret)
@@ -185,6 +196,7 @@ static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
 		ret = -EIO;
 out:
 	kfree(cbuf);
+	mutex_unlock(&dev->lock);
 	return ret;
 }
 
@@ -281,6 +293,7 @@ static int zmsb_probe(void)
 		return -EINVAL;
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	mutex_init(&dev->lock);
 	if (!dev)
 		return -ENOMEM;
 	dev->max_blocks = max_blocks;
