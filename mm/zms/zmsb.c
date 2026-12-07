@@ -185,33 +185,44 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 		struct bvec_iter iter;
 
 		bio_for_each_segment(bv, bio, iter) {
-			sector_t sec = iter.bi_sector;
-			u32 block_id;
-			void *p;
-			int ret;
+			u32 off;
 
-			if ((sec & (ZMSB_SECTORS - 1)) ||
-			    bv.bv_len != ZMSB_BLOCK_SIZE) {
+			if (bv.bv_len & (ZMSB_BLOCK_SIZE - 1)) {
 				status = BLK_STS_IOERR;
 				break;
 			}
-			block_id = (u32)(sec >> 3);
-			if (block_id >= dev->max_blocks) {
-				status = BLK_STS_IOERR;
-				break;
-			}
+			for (off = 0; off < bv.bv_len; off += ZMSB_BLOCK_SIZE) {
+				sector_t sec = iter.bi_sector + (off >> SECTOR_SHIFT);
+				struct page *page = nth_page(bv.bv_page, off >> PAGE_SHIFT);
+				unsigned int poff = (bv.bv_offset + off) & ~PAGE_MASK;
+				u32 block_id;
+				void *p;
+				int ret;
 
-			p = kmap_local_page(bv.bv_page) + bv.bv_offset;
-			if (op_is_write(req_op(rq)))
-				ret = zmsb_store_block(dev, block_id, p);
-			else
-				ret = zmsb_load_block(dev, block_id, p);
-			kunmap_local(p);
+				if (sec & (ZMSB_SECTORS - 1)) {
+					status = BLK_STS_IOERR;
+					break;
+				}
+				block_id = (u32)(sec >> 3);
+				if (block_id >= dev->max_blocks) {
+					status = BLK_STS_IOERR;
+					break;
+				}
 
-			if (ret) {
-				status = errno_to_blk_status(ret);
-				break;
+				p = kmap_local_page(page) + poff;
+				if (op_is_write(req_op(rq)))
+					ret = zmsb_store_block(dev, block_id, p);
+				else
+					ret = zmsb_load_block(dev, block_id, p);
+				kunmap_local(p);
+
+				if (ret) {
+					status = errno_to_blk_status(ret);
+					break;
+				}
 			}
+			if (status != BLK_STS_OK)
+				break;
 		}
 		if (status != BLK_STS_OK)
 			break;
