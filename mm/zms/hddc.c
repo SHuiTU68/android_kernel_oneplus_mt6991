@@ -721,17 +721,18 @@ int hddc_reclaim(struct hddc_dev *hdev, u32 max_evict)
 }
 
 static int hddc_crypto_compress(const void *page, size_t page_len,
-				const char *alg, void *buf, unsigned int *out_len)
+				const char *alg, void *buf, unsigned int buf_len,
+				unsigned int *out_len)
 {
 	struct kcompressd_job job = {
 		.alg = alg,
 		.src = page,
 		.len = page_len,
 		.dst = buf,
-		.dst_len = ZMS_DATA_CAP,
+		.dst_len = buf_len,
 	};
 	struct crypto_comp *tfm;
-	unsigned int len = ZMS_DATA_CAP;
+	unsigned int len = buf_len;
 	int ret;
 
 	ret = kcompressd_submit(&job, 1000);
@@ -756,18 +757,21 @@ static int hddc_crypto_compress(const void *page, size_t page_len,
 int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
 			size_t page_len, const char *alg, size_t *clen)
 {
-	unsigned int out_len = ZMS_DATA_CAP;
+	unsigned int buf_len = ZMS_DATA_CAP + 1024;
+	unsigned int out_len = 0;
 	void *buf;
 	int ret;
 
 	if (!hdev || !page || !page_len || !alg)
 		return -EINVAL;
 
-	buf = kmalloc(ZMS_DATA_CAP, GFP_NOFS);
+	buf = kmalloc(buf_len, GFP_NOFS);
 	if (!buf)
 		return -ENOMEM;
 
-	ret = hddc_crypto_compress(page, page_len, alg, buf, &out_len);
+	ret = hddc_crypto_compress(page, page_len, alg, buf, buf_len, &out_len);
+	if (ret == -EINVAL)
+		ret = -E2BIG;
 	if (ret)
 		goto out_buf;
 
