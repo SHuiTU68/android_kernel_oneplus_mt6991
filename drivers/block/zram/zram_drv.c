@@ -33,6 +33,9 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/workqueue.h>
+#include <linux/completion.h>
+#include <linux/uaccess.h>
 
 #include "zram_drv.h"
 
