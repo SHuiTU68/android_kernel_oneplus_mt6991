@@ -44,7 +44,7 @@ struct zmsb_dev {
 	int			major;
 };
 
-static unsigned int zmsb_mb = 512;
+static unsigned int zmsb_mb = 2048;
 module_param(zmsb_mb, uint, 0444);
 MODULE_PARM_DESC(zmsb_mb, "capacity in MiB (0 disables the device)");
 
