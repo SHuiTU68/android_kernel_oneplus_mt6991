@@ -48,7 +48,7 @@ static unsigned int zmsb_mb = 2048;
 module_param(zmsb_mb, uint, 0444);
 MODULE_PARM_DESC(zmsb_mb, "capacity in MiB (0 disables the device)");
 
-static bool zmsb_auto = true;
+static bool zmsb_auto = false;
 module_param(zmsb_auto, bool, 0644);
 MODULE_PARM_DESC(zmsb_auto, "register the block device at boot");
 
