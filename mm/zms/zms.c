@@ -645,7 +645,7 @@ void zms_destroy(struct zms_dev *dev)
 	zms_drop_pending(dev);
 	kvfree(dev->slots);
 	bitmap_free(dev->free_map);
-	kfree(dev->journal.commit_gen);
+	kvfree(dev->journal.commit_gen);
 	memset(dev, 0, sizeof(*dev));
 }
 
