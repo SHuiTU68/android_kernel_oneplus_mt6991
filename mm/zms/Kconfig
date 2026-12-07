@@ -3,5 +3,10 @@ config ZMS
 	depends on BLOCK
 	help
 	  ZMS packs multiple compressed streams into 4 KiB blocks and
-	  provides HDDC alias/delta deduplication.  It is a standalone
-	  store used by the zram-ABI compatibility layer.
+	  provides HDDC alias/delta deduplication.
+
+config ZRAM_ZMS
+	bool "ZMS-backed zram device"
+	depends on ZMS
+	help
+	  Minimal zram ABI compatible block device backed by ZMS+HDDC.
