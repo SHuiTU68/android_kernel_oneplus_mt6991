@@ -620,7 +620,7 @@ int zms_init(struct zms_dev *dev, const struct zms_backing_ops *ops,
 
 	dev->slots = kvcalloc(max_slots, sizeof(*dev->slots), GFP_KERNEL);
 	dev->free_map = bitmap_zalloc(max_blocks, GFP_KERNEL);
-	dev->journal.commit_gen = kcalloc(max_blocks, sizeof(u32), GFP_KERNEL);
+	dev->journal.commit_gen = kvcalloc(max_blocks, sizeof(u32), GFP_KERNEL);
 	if (!dev->slots || !dev->free_map || !dev->journal.commit_gen)
 		goto err;
 
