@@ -116,7 +116,8 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 	new_id = dev->next_id++;
 	ret = hddc_compress_store(&dev->hddc, new_id, src,
 				  ZMSB_BLOCK_SIZE, "zstd", &clen);
-	if (ret == -E2BIG || ret == -ENOSPC) {
+	if (ret && ret != -ENOMEM) {
+		pr_err_ratelimited("zmsb: store block %u failed %d, raw fallback\n", block_id, ret);
 		u8 *raw = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
 
 		if (!raw)
