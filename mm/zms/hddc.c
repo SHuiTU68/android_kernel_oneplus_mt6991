@@ -21,7 +21,6 @@
 #include <linux/string.h>
 #include <crypto/algapi.h>
 #include "hddc.h"
-#include "kcompressd.h"
 
 #define HDDC_DELTA_MAGIC	0x48444443	/* "HDDC" */
 #define HDDC_DELTA_HDR_LEN	16
@@ -724,24 +723,9 @@ static int hddc_crypto_compress(const void *page, size_t page_len,
 				const char *alg, void *buf, unsigned int buf_len,
 				unsigned int *out_len)
 {
-	struct kcompressd_job job = {
-		.alg = alg,
-		.src = page,
-		.len = page_len,
-		.dst = buf,
-		.dst_len = buf_len,
-	};
 	struct crypto_comp *tfm;
 	unsigned int len = buf_len;
 	int ret;
-
-	ret = kcompressd_submit(&job, 1000);
-	if (!ret) {
-		*out_len = job.out_len;
-		return 0;
-	}
-	if (ret != -EBUSY && ret != -ETIMEDOUT)
-		return ret;
 
 	tfm = crypto_alloc_comp(alg, 0, 0);
 	if (IS_ERR(tfm))
