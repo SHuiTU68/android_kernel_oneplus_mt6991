@@ -487,8 +487,11 @@ static int zmsb_probe(void)
 	if (ret)
 		goto err_disk;
 	ret = zram_sysfs_add(dev);
-	if (ret)
+	if (ret) {
+		pr_err("zram_zms: sysfs add failed %d\n", ret);
+		del_gendisk(dev->disk);
 		goto err_disk;
+	}
 
 	zmsb = dev;
 	pr_info("zram_zms: %u MiB, %u blocks, zstd+HDDC\n", zmsb_mb, max_blocks);
