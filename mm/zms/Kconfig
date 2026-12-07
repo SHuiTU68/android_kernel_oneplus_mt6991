@@ -10,3 +10,11 @@ config ZRAM_ZMS
 	depends on ZMS
 	help
 	  Minimal zram ABI compatible block device backed by ZMS+HDDC.
+
+config ZMSB
+	bool "ZMS/HDDC compressed block device"
+	depends on ZMS
+	default y
+	help
+	  Standalone 4 KiB block device backed by ZMS+HDDC.  Intended as a
+	  zram writeback backing device, not as a zram replacement.
