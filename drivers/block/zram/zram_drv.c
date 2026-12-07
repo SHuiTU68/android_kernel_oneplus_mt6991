@@ -41,6 +41,7 @@ static DEFINE_IDR(zram_index_idr);
 static DEFINE_MUTEX(zram_index_mutex);
 
 static int zram_major;
+static struct workqueue_struct *zram_wb_wq;
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
 /*
@@ -636,7 +637,7 @@ static void read_from_bdev_async(struct zram *zram, struct page *page,
 #define IDLE_WRITEBACK			(1<<1)
 #define INCOMPRESSIBLE_WRITEBACK	(1<<2)
 
-static ssize_t writeback_store(struct device *dev,
+static ssize_t __writeback_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
@@ -803,6 +804,60 @@ next:
 release_init_lock:
 	up_read(&zram->init_lock);
 
+	return ret;
+}
+
+struct zram_wb_work {
+	struct work_struct work;
+	struct device *dev;
+	struct device_attribute *attr;
+	char *buf;
+	size_t len;
+	ssize_t ret;
+	struct completion done;
+};
+
+static void zram_writeback_work_fn(struct work_struct *work)
+{
+	struct zram_wb_work *wb = container_of(work, struct zram_wb_work, work);
+
+	wb->ret = __writeback_store(wb->dev, wb->attr, wb->buf, wb->len);
+	complete(&wb->done);
+}
+
+static ssize_t writeback_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram_wb_work wb;
+	char *copy;
+	int ret;
+
+	if (!len || len > PAGE_SIZE)
+		return -EINVAL;
+	copy = kmalloc(len + 1, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	if (copy_from_user(copy, buf, len)) {
+		kfree(copy);
+		return -EFAULT;
+	}
+	copy[len] = '\0';
+
+	memset(&wb, 0, sizeof(wb));
+	wb.dev = dev;
+	wb.attr = attr;
+	wb.buf = copy;
+	wb.len = len;
+	init_completion(&wb.done);
+	INIT_WORK(&wb.work, zram_writeback_work_fn);
+
+	if (!zram_wb_wq || !queue_work(zram_wb_wq, &wb.work)) {
+		kfree(copy);
+		return -EIO;
+	}
+	wait_for_completion(&wb.done);
+	ret = wb.ret;
+	kfree(copy);
 	return ret;
 }
 
@@ -2508,6 +2563,10 @@ static int __init zram_init(void)
 		num_devices--;
 	}
 
+	zram_wb_wq = alloc_workqueue("zram_wb", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+	if (!zram_wb_wq)
+		goto out_error;
+
 	return 0;
 
 out_error:
@@ -2518,6 +2577,7 @@ out_error:
 static void __exit zram_exit(void)
 {
 	destroy_devices();
+	destroy_workqueue(zram_wb_wq);
 }
 
 module_init(zram_init);
