@@ -11,6 +11,7 @@
  */
 #include <linux/bio.h>
 #include <linux/blk-mq.h>
+#include <linux/sched/mm.h>
 #include <linux/blkdev.h>
 #include <linux/crypto.h>
 #include <linux/debugfs.h>
@@ -214,6 +215,7 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 	}
 
 	blk_mq_start_request(rq);
+	unsigned int noio_flags = memalloc_noio_save();
 
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
 		struct bio_vec bv;
@@ -274,6 +276,7 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 			break;
 	}
 
+	memalloc_noio_restore(noio_flags);
 	blk_mq_end_request(rq, status);
 	return BLK_STS_OK;
 }
