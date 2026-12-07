@@ -201,11 +201,8 @@ out:
 	return ret;
 }
 
-static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
-				  const struct blk_mq_queue_data *bd)
+static void zmsb_do_rq(struct request *rq, struct zmsb_dev *dev)
 {
-	struct request *rq = bd->rq;
-	struct zmsb_dev *dev = rq->q->queuedata;
 	struct bio *bio;
 	blk_status_t status = BLK_STS_OK;
 
@@ -214,7 +211,6 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 		return BLK_STS_OK;
 	}
 
-	blk_mq_start_request(rq);
 	unsigned int noio_flags = memalloc_noio_save();
 
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
@@ -278,6 +274,39 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	memalloc_noio_restore(noio_flags);
 	blk_mq_end_request(rq, status);
+}
+
+struct zmsb_work { struct work_struct work; struct request *rq; };
+static struct workqueue_struct *zmsb_wq;
+
+static void zmsb_work_fn(struct work_struct *work)
+{
+	struct zmsb_work *w = container_of(work, struct zmsb_work, work);
+	struct request *rq = w->rq;
+	struct zmsb_dev *dev = rq->q->queuedata;
+
+	kfree(w);
+	if (!dev) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return;
+	}
+	zmsb_do_rq(rq, dev);
+}
+
+static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
+				  const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	struct zmsb_work *w = kmalloc(sizeof(*w), GFP_ATOMIC);
+
+	if (!w) {
+		blk_mq_end_request(rq, BLK_STS_RESOURCE);
+		return BLK_STS_OK;
+	}
+	w->rq = rq;
+	INIT_WORK(&w->work, zmsb_work_fn);
+	blk_mq_start_request(rq);
+	queue_work(zmsb_wq, &w->work);
 	return BLK_STS_OK;
 }
 
@@ -528,6 +557,10 @@ static void __exit zmsb_exit(void)
 {
 	struct zmsb_dev *dev = zmsb;
 
+	if (zmsb_wq) {
+		destroy_workqueue(zmsb_wq);
+		zmsb_wq = NULL;
+	}
 	if (zmsb_dir)
 		debugfs_remove_recursive(zmsb_dir);
 	if (zram_control_class) {
@@ -619,6 +652,9 @@ static int __init zmsb_init(void)
 		return PTR_ERR(zram_control_class);
 	class_create_file(zram_control_class, &class_attr_hot_add);
 	class_create_file(zram_control_class, &class_attr_hot_remove);
+	zmsb_wq = alloc_workqueue("zram_zms", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!zmsb_wq)
+		return -ENOMEM;
 	if (!zmsb_auto) {
 		debugfs_create_file("start", 0200, zmsb_dir, NULL,
 				    &zmsb_start_fops);
