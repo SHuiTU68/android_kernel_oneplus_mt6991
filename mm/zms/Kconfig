@@ -1,0 +1,7 @@
+config ZMS
+	bool "ZMS compressed block store"
+	depends on BLOCK
+	help
+	  ZMS packs multiple compressed streams into 4 KiB blocks and
+	  provides HDDC alias/delta deduplication.  It is a standalone
+	  store used by the zram-ABI compatibility layer.
