@@ -23,6 +23,7 @@
 #include <linux/vmalloc.h>
 #include "hddc.h"
 #include "zms.h"
+#include <linux/swap.h>
 
 #define ZMSB_NAME	"zmsb0"
 #define ZMSB_BLOCK_SIZE	4096U
@@ -346,6 +347,44 @@ static void __exit zmsb_exit(void)
 	zmsb = NULL;
 }
 
+
+static int zmsb_format(void)
+{
+	struct zmsb_dev *dev = zmsb;
+	union swap_header *h;
+	u64 pages;
+	u8 *buf;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	buf = kzalloc(ZMSB_BLOCK_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	h = (union swap_header *)buf;
+	pages = (u64)dev->max_blocks * ZMSB_BLOCK_SIZE / PAGE_SIZE;
+	h->info.version = 1;
+	h->info.last_page = pages - 1;
+	memcpy(h->magic.magic, "SWAPSPACE2", 10);
+	memcpy(h->info.sws_volume, "zmsb", 4);
+	ret = zmsb_store_block(dev, 0, buf);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t zmsb_format_write(struct file *file, const char __user *buf,
+				 size_t len, loff_t *off)
+{
+	int ret = zmsb_format();
+
+	return ret ? ret : len;
+}
+
+static const struct file_operations zmsb_format_fops = {
+	.write = zmsb_format_write,
+	.llseek = no_llseek,
+};
+
 static ssize_t zmsb_start_write(struct file *file, const char __user *buf,
 				  size_t len, loff_t *off)
 {
@@ -368,6 +407,8 @@ static int __init zmsb_init(void)
 	if (!zmsb_auto) {
 		debugfs_create_file("start", 0200, zmsb_dir, NULL,
 				    &zmsb_start_fops);
+	debugfs_create_file("format", 0200, zmsb_dir, NULL,
+			    &zmsb_format_fops);
 		pr_info("zmsb: auto=0, write 1 to /sys/kernel/debug/zmsb/start\n");
 		return 0;
 	}
