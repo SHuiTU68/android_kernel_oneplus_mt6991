@@ -38,6 +38,7 @@ struct zmsb_dev {
 	u32			*map;
 	u32			next_id;
 	u32			max_blocks;
+	int			major;
 };
 
 static unsigned int zmsb_mb = 512;
@@ -281,9 +282,14 @@ static int zmsb_probe(void)
 		ret = PTR_ERR(dev->disk);
 		goto err_tags;
 	}
-	dev->disk->major = 0;
+	dev->major = register_blkdev(0, "zmsb");
+	if (dev->major <= 0) {
+		ret = dev->major ? dev->major : -EBUSY;
+		goto err_disk;
+	}
+	dev->disk->major = dev->major;
 	dev->disk->first_minor = 0;
-	dev->disk->minors = 0;
+	dev->disk->minors = 1;
 	dev->disk->fops = &zmsb_fops;
 	dev->disk->private_data = dev;
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
@@ -303,6 +309,8 @@ static int zmsb_probe(void)
 
 err_disk:
 	put_disk(dev->disk);
+	if (dev->major > 0)
+		unregister_blkdev(dev->major, "zmsb");
 err_tags:
 	blk_mq_free_tag_set(&dev->tag_set);
 err_hddc:
@@ -326,6 +334,7 @@ static void __exit zmsb_exit(void)
 	if (!dev)
 		return;
 	del_gendisk(dev->disk);
+	unregister_blkdev(dev->major, "zmsb");
 	put_disk(dev->disk);
 	blk_mq_free_tag_set(&dev->tag_set);
 	hddc_destroy(&dev->hddc);
