@@ -508,7 +508,7 @@ static int zmsb_probe(void)
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
 	/* loop and partition scanners submit 512-byte units; the driver
 	 * coalesces them into 4K blocks internally. */
-	blk_queue_logical_block_size(dev->disk->queue, 512);
+	blk_queue_logical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
 	blk_queue_physical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
 	blk_queue_io_min(dev->disk->queue, ZMSB_BLOCK_SIZE);
 	blk_queue_flag_set(QUEUE_FLAG_NONROT, dev->disk->queue);
