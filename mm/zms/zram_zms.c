@@ -381,17 +381,17 @@ static const struct attribute_group zram_zms_attr_group = {
 };
 
 static struct class *zram_control_class;
-static ssize_t hot_add_show(struct class *c, struct class_attribute *a, char *buf)
+static ssize_t hot_add_show(const struct class *c, struct class_attribute *a, char *buf)
 {
 	return sysfs_emit(buf, "0\n");
 }
-static ssize_t hot_add_store(struct class *c, struct class_attribute *a,
+static ssize_t hot_add_store(const struct class *c, struct class_attribute *a,
 			     const char *buf, size_t len)
 {
 	return len;
 }
 static CLASS_ATTR_RW(hot_add);
-static ssize_t hot_remove_store(struct class *c, struct class_attribute *a,
+static ssize_t hot_remove_store(const struct class *c, struct class_attribute *a,
 				const char *buf, size_t len)
 {
 	return -EINVAL;
