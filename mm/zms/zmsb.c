@@ -37,6 +37,7 @@ struct zmsb_dev {
 	u8			*store;
 	unsigned long		*committed;
 	u32			*map;
+	u8			**raw;
 	u32			next_id;
 	u32			max_blocks;
 	int			major;
@@ -115,11 +116,27 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 	new_id = dev->next_id++;
 	ret = hddc_compress_store(&dev->hddc, new_id, src,
 				  ZMSB_BLOCK_SIZE, "zstd", &clen);
+	if (ret == -E2BIG || ret == -ENOSPC) {
+		u8 *raw = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
+
+		if (!raw)
+			return -ENOMEM;
+		memcpy(raw, src, ZMSB_BLOCK_SIZE);
+		old_id = dev->map[block_id];
+		dev->map[block_id] = 0;
+		if (old_id)
+			hddc_evict(&dev->hddc, old_id);
+		kvfree(dev->raw[block_id]);
+		dev->raw[block_id] = raw;
+		return 0;
+	}
 	if (ret)
 		return ret;
 
 	old_id = dev->map[block_id];
 	dev->map[block_id] = new_id;
+	kvfree(dev->raw[block_id]);
+	dev->raw[block_id] = NULL;
 	if (old_id)
 		hddc_evict(&dev->hddc, old_id);
 	return 0;
@@ -136,6 +153,11 @@ static int zmsb_load_block(struct zmsb_dev *dev, u32 block_id, void *dst)
 
 	if (block_id >= dev->max_blocks)
 		return -EINVAL;
+
+	if (dev->raw[block_id]) {
+		memcpy(dst, dev->raw[block_id], ZMSB_BLOCK_SIZE);
+		return 0;
+	}
 
 	obj_id = dev->map[block_id];
 	if (!obj_id) {
@@ -265,8 +287,9 @@ static int zmsb_probe(void)
 	dev->store = vzalloc((size_t)max_blocks * ZMSB_BLOCK_SIZE);
 	dev->committed = bitmap_zalloc(max_blocks, GFP_KERNEL);
 	dev->map = vzalloc((size_t)max_blocks * sizeof(*dev->map));
+	dev->raw = kvcalloc(max_blocks, sizeof(*dev->raw), GFP_KERNEL);
 	dev->next_id = max_blocks + 1;
-	if (!dev->store || !dev->committed || !dev->map) {
+	if (!dev->store || !dev->committed || !dev->map || !dev->raw) {
 		ret = -ENOMEM;
 		goto err_free;
 	}
@@ -332,6 +355,12 @@ err_zms:
 err_free:
 	bitmap_free(dev->committed);
 	vfree(dev->map);
+	if (dev->raw) {
+		u32 i;
+		for (i = 0; i < dev->max_blocks; i++)
+			kvfree(dev->raw[i]);
+		kvfree(dev->raw);
+	}
 	vfree(dev->store);
 	kfree(dev);
 	return ret;
@@ -353,6 +382,12 @@ static void __exit zmsb_exit(void)
 	zms_destroy(&dev->zms);
 	bitmap_free(dev->committed);
 	vfree(dev->map);
+	if (dev->raw) {
+		u32 i;
+		for (i = 0; i < dev->max_blocks; i++)
+			kvfree(dev->raw[i]);
+		kvfree(dev->raw);
+	}
 	vfree(dev->store);
 	kfree(dev);
 	zmsb = NULL;
