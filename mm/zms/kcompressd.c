@@ -115,8 +115,23 @@ int kcompressd_submit(struct kcompressd_job *job, unsigned int timeout_ms)
 
 	left = wait_for_completion_timeout(&node.done,
 					   msecs_to_jiffies(timeout_ms));
-	if (!left)
-		return -ETIMEDOUT;
+	if (!left) {
+		/*
+		 * The worker may have already taken the node.  If it is still
+		 * queued, remove it while holding the queue lock and return;
+		 * otherwise wait for the in-flight worker to finish before the
+		 * stack node goes away.
+		 */
+		spin_lock(&kcompressd_lock);
+		if (!list_empty(&node.node)) {
+			list_del_init(&node.node);
+			kcompressd_queue_len--;
+			spin_unlock(&kcompressd_lock);
+			return -ETIMEDOUT;
+		}
+		spin_unlock(&kcompressd_lock);
+		wait_for_completion(&node.done);
+	}
 
 	return job->ret;
 }
