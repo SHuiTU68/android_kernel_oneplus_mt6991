@@ -120,7 +120,7 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 	mutex_unlock(&dev->lock);
 
 	ret = hddc_compress_store(&dev->hddc, new_id, src,
-				  ZMSB_BLOCK_SIZE, "zstd", &clen);
+				  ZMSB_BLOCK_SIZE, "zstd", false, &clen);
 	mutex_lock(&dev->lock);
 	if (ret && ret != -ENOMEM) {
 		u8 *raw = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
