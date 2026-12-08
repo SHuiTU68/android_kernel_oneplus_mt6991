@@ -86,6 +86,8 @@ int hddc_reclaim(struct hddc_dev *hdev, u32 max_evict);
  * ones become deltas, and only raw streams reach ZMS.
  */
 int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
-			size_t page_len, const char *alg, size_t *clen);
+			size_t page_len, const char *alg, bool dedup,
+			size_t *clen);
+int hddc_store_raw(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len);
 
 #endif /* _LINUX_HDDC_H */
