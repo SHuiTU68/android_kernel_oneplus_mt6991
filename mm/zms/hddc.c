@@ -458,6 +458,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 			s->base_id = base->obj_id;
 			s->len = (u16)len;
 			s->crc = crc;
+			hddc_slot_seal(s);
 			base->refs++;
 			hddc_touch(hdev, base);
 			atomic64_inc(&hdev->stats.alias_stores);
@@ -512,6 +513,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 			s->crc = crc;
 			s->delta = delta;
 			s->delta_len = delta_len;
+			hddc_slot_seal(s);
 			delta = NULL;
 			best->refs++;
 			hddc_touch(hdev, best);
@@ -542,6 +544,7 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	s->kind = HDDC_RAW;
 	s->len = (u16)len;
 	s->crc = crc;
+	hddc_slot_seal(s);
 	atomic64_inc(&hdev->stats.raw_stores);
 	ret = 0;
 
