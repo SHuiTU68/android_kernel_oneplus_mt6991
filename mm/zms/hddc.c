@@ -21,6 +21,7 @@
 #include <linux/string.h>
 #include <crypto/algapi.h>
 #include "hddc.h"
+#include "kcompressd.h"
 
 #define HDDC_DELTA_MAGIC	0x48444443	/* "HDDC" */
 #define HDDC_DELTA_HDR_LEN	16
@@ -399,7 +400,9 @@ static int hddc_promote_base_locked(struct hddc_dev *hdev,
 		kvfree(s->delta);
 		s->delta = NULL;
 		s->delta_len = 0;
+		hddc_slot_seal(s);
 		base->refs--;
+		hddc_slot_seal(base);
 		atomic64_inc(&hdev->stats.promotions);
 	}
 
@@ -543,10 +546,8 @@ int hddc_store(struct hddc_dev *hdev, u32 obj_id, const void *data, size_t len)
 	ret = 0;
 
 out:
-	hddc_seal_all(hdev);
 	kfree(base_buf);
 	kfree(delta);
-	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -566,7 +567,6 @@ int hddc_load_len(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len,
 		if (s && out_len)
 			*out_len = s->len;
 	}
-	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -593,8 +593,10 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 
 	if (s->kind != HDDC_RAW) {
 		base = hddc_find(hdev, s->base_id);
-		if (base && base->refs)
+		if (base && base->refs) {
 			base->refs--;
+			hddc_slot_seal(base);
+		}
 		hddc_free_slot(s);
 		goto out;
 	}
@@ -616,7 +618,6 @@ int hddc_evict(struct hddc_dev *hdev, u32 obj_id)
 		hddc_free_slot(s);
 
 out:
-	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -638,7 +639,6 @@ int hddc_pin(struct hddc_dev *hdev, u32 obj_id)
 	hddc_touch(hdev, s);
 	atomic64_inc(&hdev->stats.pins);
 out:
-	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -657,8 +657,8 @@ int hddc_unpin(struct hddc_dev *hdev, u32 obj_id)
 		goto out;
 	}
 	s->pins--;
+	hddc_slot_seal(s);
 out:
-	hddc_seal_all(hdev);
 	mutex_unlock(&hdev->lock);
 	return ret;
 }
@@ -723,9 +723,24 @@ static int hddc_crypto_compress(const void *page, size_t page_len,
 				const char *alg, void *buf, unsigned int buf_len,
 				unsigned int *out_len)
 {
+	struct kcompressd_job job = {
+		.alg = alg,
+		.src = page,
+		.len = page_len,
+		.dst = buf,
+		.dst_len = buf_len,
+	};
 	struct crypto_comp *tfm;
 	unsigned int len = buf_len;
 	int ret;
+
+	ret = kcompressd_submit(&job, 1000);
+	if (!ret) {
+		*out_len = job.out_len;
+		return 0;
+	}
+	if (ret != -EBUSY && ret != -ETIMEDOUT)
+		return ret;
 
 	tfm = crypto_alloc_comp(alg, 0, 0);
 	if (IS_ERR(tfm))
