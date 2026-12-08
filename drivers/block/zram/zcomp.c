@@ -12,6 +12,7 @@
 #include <linux/cpu.h>
 #include <linux/crypto.h>
 #include <linux/vmalloc.h>
+#include <linux/module.h>
 
 #include "zcomp.h"
 
@@ -32,11 +33,11 @@ static const char * const backends[] = {
 #if IS_ENABLED(CONFIG_CRYPTO_ZSTD)
 	"zstd",
 #endif
-#if IS_ENABLED(CONFIG_ZCOMP_HDDC)
-	"zstd-hddc",
-	"lz4-hddc",
-#endif
 };
+
+static bool hddc_assist;
+module_param_named(hddc_assist, hddc_assist, bool, 0644);
+MODULE_PARM_DESC(hddc_assist, "Route zstd/lz4 through HDDC dedup (default off)");
 
 static void zcomp_strm_free(struct zcomp_strm *zstrm)
 {
@@ -53,7 +54,15 @@ static void zcomp_strm_free(struct zcomp_strm *zstrm)
  */
 static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
 {
-	zstrm->tfm = crypto_alloc_comp(comp->name, 0, 0);
+	const char *crypto_name = comp->name;
+
+	if (hddc_assist) {
+		if (!strcmp(comp->name, "zstd"))
+			crypto_name = "zstd-hddc";
+		else if (!strcmp(comp->name, "lz4"))
+			crypto_name = "lz4-hddc";
+	}
+	zstrm->tfm = crypto_alloc_comp(crypto_name, 0, 0);
 	/*
 	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
 	 * case when compressed size is larger than the original one
