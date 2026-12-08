@@ -33,7 +33,8 @@ static const char * const backends[] = {
 	"zstd",
 #endif
 #if IS_ENABLED(CONFIG_ZCOMP_HDDC)
-	"hddc",
+	"zstd-hddc",
+	"lz4-hddc",
 #endif
 };
 
