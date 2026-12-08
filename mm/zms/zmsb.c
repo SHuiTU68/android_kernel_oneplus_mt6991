@@ -11,7 +11,6 @@
  */
 #include <linux/bio.h>
 #include <linux/blk-mq.h>
-#include <linux/sched/mm.h>
 #include <linux/blkdev.h>
 #include <linux/crypto.h>
 #include <linux/debugfs.h>
@@ -49,9 +48,9 @@ static unsigned int zmsb_mb = 2048;
 module_param(zmsb_mb, uint, 0444);
 MODULE_PARM_DESC(zmsb_mb, "capacity in MiB (0 disables the device)");
 
-static bool zmsb_auto = true;
+static bool zmsb_auto;
 module_param(zmsb_auto, bool, 0644);
-MODULE_PARM_DESC(zmsb_auto, "register the block device at boot");
+MODULE_PARM_DESC(zmsb_auto, "register the block device at boot (default: off for debug)");
 
 static struct dentry *zmsb_dir;
 
@@ -201,12 +200,21 @@ out:
 	return ret;
 }
 
-static void zmsb_do_rq(struct request *rq, struct zmsb_dev *dev)
+static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
+				  const struct blk_mq_queue_data *bd)
 {
+	struct request *rq = bd->rq;
+	struct zmsb_dev *dev = rq->q->queuedata;
 	struct bio *bio;
 	blk_status_t status = BLK_STS_OK;
 
-	unsigned int noio_flags = memalloc_noio_save();
+	if (!dev) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+
+	blk_mq_start_request(rq);
+	pr_info("zmsb rq op=%d sector=%llu\n", req_op(rq), (unsigned long long)blk_rq_pos(rq));
 
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
 		struct bio_vec bv;
@@ -267,41 +275,7 @@ static void zmsb_do_rq(struct request *rq, struct zmsb_dev *dev)
 			break;
 	}
 
-	memalloc_noio_restore(noio_flags);
 	blk_mq_end_request(rq, status);
-}
-
-struct zmsb_work { struct work_struct work; struct request *rq; };
-static struct workqueue_struct *zmsb_wq;
-
-static void zmsb_work_fn(struct work_struct *work)
-{
-	struct zmsb_work *w = container_of(work, struct zmsb_work, work);
-	struct request *rq = w->rq;
-	struct zmsb_dev *dev = rq->q->queuedata;
-
-	kfree(w);
-	if (!dev) {
-		blk_mq_end_request(rq, BLK_STS_IOERR);
-		return;
-	}
-	zmsb_do_rq(rq, dev);
-}
-
-static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
-				  const struct blk_mq_queue_data *bd)
-{
-	struct request *rq = bd->rq;
-	struct zmsb_work *w = kmalloc(sizeof(*w), GFP_ATOMIC);
-
-	if (!w) {
-		blk_mq_end_request(rq, BLK_STS_RESOURCE);
-		return BLK_STS_OK;
-	}
-	w->rq = rq;
-	INIT_WORK(&w->work, zmsb_work_fn);
-	blk_mq_start_request(rq);
-	queue_work(zmsb_wq, &w->work);
 	return BLK_STS_OK;
 }
 
@@ -314,132 +288,6 @@ static const struct block_device_operations zmsb_fops = {
 };
 
 static struct zmsb_dev *zmsb;
-
-#if 0 /* zram ABI not used for zmsb standalone */
-static ssize_t disksize_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	struct zmsb_dev *dev = dev_get_drvdata(d);
-	if (!dev)
-		return -ENODEV;
-	return sysfs_emit(buf, "%llu\n", (u64)get_capacity(dev->disk) << SECTOR_SHIFT);
-}
-
-static ssize_t disksize_store(struct device *d, struct device_attribute *a,
-			      const char *buf, size_t len)
-{
-	struct zmsb_dev *dev = dev_get_drvdata(d);
-	u64 bytes;
-	int ret;
-
-	if (!dev)
-		return -ENODEV;
-	ret = kstrtoull(buf, 10, &bytes);
-	if (ret)
-		return ret;
-	if (bytes > (u64)dev->max_blocks * ZMSB_BLOCK_SIZE)
-		return -EINVAL;
-	set_capacity(dev->disk, bytes >> SECTOR_SHIFT);
-	return len;
-}
-static DEVICE_ATTR_RW(disksize);
-
-static ssize_t comp_algorithm_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "zstd\n");
-}
-static ssize_t comp_algorithm_store(struct device *d, struct device_attribute *a,
-				    const char *buf, size_t len)
-{
-	if (sysfs_streq(buf, "zstd") || sysfs_streq(buf, "lz4") || sysfs_streq(buf, "lzo"))
-		return len;
-	return -EINVAL;
-}
-static DEVICE_ATTR_RW(comp_algorithm);
-
-static ssize_t reset_store(struct device *d, struct device_attribute *a,
-			   const char *buf, size_t len)
-{
-	struct zmsb_dev *dev = dev_get_drvdata(d);
-	u32 i;
-
-	if (!dev)
-		return -ENODEV;
-	mutex_lock(&dev->lock);
-	for (i = 0; i < dev->max_blocks; i++) {
-		kvfree(dev->raw[i]);
-		dev->raw[i] = NULL;
-	}
-	memset(dev->map, 0, (size_t)dev->max_blocks * sizeof(*dev->map));
-	memset(dev->store, 0, (size_t)dev->max_blocks * ZMSB_BLOCK_SIZE);
-	bitmap_zero(dev->committed, dev->max_blocks);
-	dev->next_id = dev->max_blocks + 1;
-	set_capacity(dev->disk, 0);
-	mutex_unlock(&dev->lock);
-	return len;
-}
-static DEVICE_ATTR_WO(reset);
-
-static ssize_t mem_used_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "0\n");
-}
-static DEVICE_ATTR_RO(mem_used);
-static ssize_t orig_data_size_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "0\n");
-}
-static DEVICE_ATTR_RO(orig_data_size);
-static ssize_t compr_data_size_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "0\n");
-}
-static DEVICE_ATTR_RO(compr_data_size);
-
-static struct attribute *zram_zms_attrs[] = {
-	&dev_attr_disksize.attr,
-	&dev_attr_comp_algorithm.attr,
-	&dev_attr_reset.attr,
-	&dev_attr_mem_used.attr,
-	&dev_attr_orig_data_size.attr,
-	&dev_attr_compr_data_size.attr,
-	NULL,
-};
-static const struct attribute_group zram_zms_attr_group = {
-	.attrs = zram_zms_attrs,
-};
-
-static struct class *zram_control_class;
-static ssize_t hot_add_show(const struct class *c, const struct class_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "0\n");
-}
-static ssize_t hot_add_store(const struct class *c, const struct class_attribute *a,
-			     const char *buf, size_t len)
-{
-	return len;
-}
-static CLASS_ATTR_RW(hot_add);
-static ssize_t hot_remove_store(const struct class *c, const struct class_attribute *a,
-				const char *buf, size_t len)
-{
-	return -EINVAL;
-}
-static CLASS_ATTR_WO(hot_remove);
-
-static int zram_sysfs_add(struct zmsb_dev *dev)
-{
-	int ret;
-
-	dev_set_drvdata(&dev->disk->part0->bd_device, dev);
-	ret = sysfs_create_group(&dev->disk->part0->bd_device.kobj,
-				 &zram_zms_attr_group);
-	if (ret)
-		return ret;
-	return 0;
-}
-
-
-#endif
 
 static int zmsb_probe(void)
 {
@@ -482,7 +330,7 @@ static int zmsb_probe(void)
 
 	dev->tag_set.ops = &zmsb_mq_ops;
 	dev->tag_set.nr_hw_queues = 1;
-	dev->tag_set.queue_depth = 128;
+	dev->tag_set.queue_depth = 1;
 	dev->tag_set.numa_node = NUMA_NO_NODE;
 	dev->tag_set.flags = BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING;
 	dev->tag_set.driver_data = dev;
@@ -508,7 +356,7 @@ static int zmsb_probe(void)
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
 	/* loop and partition scanners submit 512-byte units; the driver
 	 * coalesces them into 4K blocks internally. */
-	blk_queue_logical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
+	blk_queue_logical_block_size(dev->disk->queue, 512);
 	blk_queue_physical_block_size(dev->disk->queue, ZMSB_BLOCK_SIZE);
 	blk_queue_io_min(dev->disk->queue, ZMSB_BLOCK_SIZE);
 	blk_queue_flag_set(QUEUE_FLAG_NONROT, dev->disk->queue);
@@ -517,6 +365,7 @@ static int zmsb_probe(void)
 	ret = add_disk(dev->disk);
 	if (ret)
 		goto err_disk;
+
 	zmsb = dev;
 	pr_info("zmsb: %u MiB, %u blocks, zstd+HDDC\n", zmsb_mb, max_blocks);
 	return 0;
@@ -549,10 +398,6 @@ static void __exit zmsb_exit(void)
 {
 	struct zmsb_dev *dev = zmsb;
 
-	if (zmsb_wq) {
-		destroy_workqueue(zmsb_wq);
-		zmsb_wq = NULL;
-	}
 	if (zmsb_dir)
 		debugfs_remove_recursive(zmsb_dir);
 	if (!dev)
@@ -595,7 +440,7 @@ static int zmsb_format(void)
 	h->info.version = 1;
 	h->info.last_page = pages - 1;
 	memcpy(h->magic.magic, "SWAPSPACE2", 10);
-	memcpy(h->info.sws_volume, "zram", 4);
+	memcpy(h->info.sws_volume, "zmsb", 4);
 	ret = zmsb_store_block(dev, 0, buf);
 	kfree(buf);
 	return ret;
@@ -633,9 +478,6 @@ static const struct file_operations zmsb_start_fops = {
 static int __init zmsb_init(void)
 {
 	zmsb_dir = debugfs_create_dir("zmsb", NULL);
-	zmsb_wq = alloc_workqueue("zmsb", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!zmsb_wq)
-		return -ENOMEM;
 	if (!zmsb_auto) {
 		debugfs_create_file("start", 0200, zmsb_dir, NULL,
 				    &zmsb_start_fops);
