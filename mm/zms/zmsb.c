@@ -118,8 +118,11 @@ static int zmsb_store_block(struct zmsb_dev *dev, u32 block_id,
 
 	mutex_lock(&dev->lock);
 	new_id = dev->next_id++;
+	mutex_unlock(&dev->lock);
+
 	ret = hddc_compress_store(&dev->hddc, new_id, src,
 				  ZMSB_BLOCK_SIZE, "zstd", &clen);
+	mutex_lock(&dev->lock);
 	if (ret && ret != -ENOMEM) {
 		u8 *raw = kmalloc(ZMSB_BLOCK_SIZE, GFP_NOIO);
 
@@ -394,7 +397,7 @@ static int zmsb_probe(void)
 	}
 	dev->disk->major = dev->major;
 	dev->disk->first_minor = 0;
-	dev->disk->minors = 1;
+	dev->disk->minors = 0;
 	dev->disk->fops = &zmsb_fops;
 	dev->disk->private_data = dev;
 	/* 4 KiB logical blocks: mkswap/swap will submit full-block bios. */
