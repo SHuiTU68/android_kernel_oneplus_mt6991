@@ -640,18 +640,112 @@ static void read_from_bdev_async(struct zram *zram, struct page *page,
 #define IDLE_WRITEBACK			(1<<1)
 #define INCOMPRESSIBLE_WRITEBACK	(1<<2)
 
+#define ZRAM_WB_BATCH 32
+
+struct zram_wb_entry {
+	struct page *page;
+	struct bio *bio;
+	unsigned long index;
+	u32 blk_idx;
+	int err;
+	struct zram_wb_batch *batch;
+};
+
+struct zram_wb_batch {
+	atomic_t done;
+	struct completion comp;
+	struct zram_wb_entry entries[ZRAM_WB_BATCH];
+};
+
+static void zram_wb_endio(struct bio *bio)
+{
+	struct zram_wb_entry *e = bio->bi_private;
+	struct zram_wb_batch *b = e->batch;
+
+	e->err = blk_status_to_errno(bio->bi_status);
+	bio_put(bio);
+	if (atomic_dec_and_test(&b->done))
+		complete(&b->comp);
+}
+
+static void zram_wb_clear_flags(struct zram *zram, unsigned long index)
+{
+	zram_slot_lock(zram, index);
+	zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+	zram_clear_flag(zram, index, ZRAM_IDLE);
+	zram_slot_unlock(zram, index);
+}
+
+static void zram_wb_process_entry(struct zram *zram,
+				  struct zram_wb_entry *e, ssize_t *ret)
+{
+	if (e->err) {
+		*ret = e->err;
+		zram_wb_clear_flags(zram, e->index);
+		free_block_bdev(zram, e->blk_idx);
+		goto out;
+	}
+
+	atomic64_inc(&zram->stats.bd_writes);
+
+	zram_slot_lock(zram, e->index);
+	if (!zram_allocated(zram, e->index) ||
+	    !zram_test_flag(zram, e->index, ZRAM_IDLE)) {
+		zram_clear_flag(zram, e->index, ZRAM_UNDER_WB);
+		zram_clear_flag(zram, e->index, ZRAM_IDLE);
+		zram_slot_unlock(zram, e->index);
+		free_block_bdev(zram, e->blk_idx);
+		goto out;
+	}
+
+	zram_free_page(zram, e->index);
+	zram_clear_flag(zram, e->index, ZRAM_UNDER_WB);
+	zram_set_flag(zram, e->index, ZRAM_WB);
+	zram_set_element(zram, e->index, e->blk_idx);
+	atomic64_inc(&zram->stats.pages_stored);
+	spin_lock(&zram->wb_limit_lock);
+	if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
+		zram->bd_wb_limit -= 1UL << (PAGE_SHIFT - 12);
+	spin_unlock(&zram->wb_limit_lock);
+	zram_slot_unlock(zram, e->index);
+
+out:
+	if (e->page)
+		__free_page(e->page);
+	e->page = NULL;
+	e->bio = NULL;
+}
+
+static void zram_wb_flush_batch(struct zram *zram, struct zram_wb_batch *b,
+				int *nr, ssize_t *ret)
+{
+	int i;
+
+	if (!*nr)
+		return;
+
+	atomic_set(&b->done, *nr);
+	reinit_completion(&b->comp);
+	for (i = 0; i < *nr; i++)
+		submit_bio(b->entries[i].bio);
+	wait_for_completion(&b->comp);
+
+	for (i = 0; i < *nr; i++)
+		zram_wb_process_entry(zram, &b->entries[i], ret);
+	*nr = 0;
+}
+
 static ssize_t __writeback_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
 	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	unsigned long index = 0;
-	struct bio bio;
-	struct bio_vec bio_vec;
-	struct page *page;
-	ssize_t ret = len;
-	int mode, err;
+	struct zram_wb_batch batch;
+	struct zram_wb_entry *e;
 	unsigned long blk_idx = 0;
+	ssize_t ret = len;
+	int mode, err, batch_nr = 0;
 
 	if (sysfs_streq(buf, "idle"))
 		mode = IDLE_WRITEBACK;
@@ -684,11 +778,8 @@ static ssize_t __writeback_store(struct device *dev,
 		goto release_init_lock;
 	}
 
-	page = alloc_page(GFP_KERNEL);
-	if (!page) {
-		ret = -ENOMEM;
-		goto release_init_lock;
-	}
+	memset(&batch, 0, sizeof(batch));
+	init_completion(&batch.comp);
 
 	for (; nr_pages != 0; index++, nr_pages--) {
 		spin_lock(&zram->wb_limit_lock);
@@ -710,12 +801,10 @@ static ssize_t __writeback_store(struct device *dev,
 		zram_slot_lock(zram, index);
 		if (!zram_allocated(zram, index))
 			goto next;
-
 		if (zram_test_flag(zram, index, ZRAM_WB) ||
-				zram_test_flag(zram, index, ZRAM_SAME) ||
-				zram_test_flag(zram, index, ZRAM_UNDER_WB))
+		    zram_test_flag(zram, index, ZRAM_SAME) ||
+		    zram_test_flag(zram, index, ZRAM_UNDER_WB))
 			goto next;
-
 		if (mode & IDLE_WRITEBACK &&
 		    !zram_test_flag(zram, index, ZRAM_IDLE))
 			goto next;
@@ -726,84 +815,63 @@ static ssize_t __writeback_store(struct device *dev,
 		    !zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
 			goto next;
 
-		/*
-		 * Clearing ZRAM_UNDER_WB is duty of caller.
-		 * IOW, zram_free_page never clear it.
-		 */
 		zram_set_flag(zram, index, ZRAM_UNDER_WB);
-		/* Need for hugepage writeback racing */
 		zram_set_flag(zram, index, ZRAM_IDLE);
 		zram_slot_unlock(zram, index);
-		if (zram_read_page(zram, page, index, NULL)) {
-			zram_slot_lock(zram, index);
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
-			zram_slot_unlock(zram, index);
+
+		e = &batch.entries[batch_nr];
+		e->batch = &batch;
+		e->index = index;
+		e->blk_idx = blk_idx;
+		e->err = 0;
+		e->page = alloc_page(GFP_NOIO);
+		if (!e->page) {
+			zram_wb_clear_flags(zram, index);
+			free_block_bdev(zram, blk_idx);
+			ret = -ENOMEM;
+			blk_idx = 0;
+			break;
+		}
+
+		if (zram_read_page(zram, e->page, index, NULL)) {
+			zram_wb_clear_flags(zram, index);
+			free_block_bdev(zram, blk_idx);
+			__free_page(e->page);
+			e->page = NULL;
+			blk_idx = 0;
 			continue;
 		}
 
-		bio_init(&bio, zram->bdev, &bio_vec, 1,
-			 REQ_OP_WRITE | REQ_SYNC);
-		bio.bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
-		__bio_add_page(&bio, page, PAGE_SIZE, 0);
-
-		/*
-		 * XXX: A single page IO would be inefficient for write
-		 * but it would be not bad as starter.
-		 */
-		err = submit_bio_wait(&bio);
-		if (err) {
-			zram_slot_lock(zram, index);
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
-			zram_slot_unlock(zram, index);
-			/*
-			 * BIO errors are not fatal, we continue and simply
-			 * attempt to writeback the remaining objects (pages).
-			 * At the same time we need to signal user-space that
-			 * some writes (at least one, but also could be all of
-			 * them) were not successful and we do so by returning
-			 * the most recent BIO error.
-			 */
-			ret = err;
-			continue;
+		e->bio = bio_alloc(zram->bdev, 1, REQ_OP_WRITE | REQ_SYNC,
+				   GFP_NOIO);
+		if (!e->bio) {
+			zram_wb_clear_flags(zram, index);
+			free_block_bdev(zram, blk_idx);
+			__free_page(e->page);
+			e->page = NULL;
+			ret = -ENOMEM;
+			blk_idx = 0;
+			break;
 		}
+		e->bio->bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
+		__bio_add_page(e->bio, e->page, PAGE_SIZE, 0);
+		e->bio->bi_private = e;
+		e->bio->bi_end_io = zram_wb_endio;
 
-		atomic64_inc(&zram->stats.bd_writes);
-		/*
-		 * We released zram_slot_lock so need to check if the slot was
-		 * changed. If there is freeing for the slot, we can catch it
-		 * easily by zram_allocated.
-		 * A subtle case is the slot is freed/reallocated/marked as
-		 * ZRAM_IDLE again. To close the race, idle_store doesn't
-		 * mark ZRAM_IDLE once it found the slot was ZRAM_UNDER_WB.
-		 * Thus, we could close the race by checking ZRAM_IDLE bit.
-		 */
-		zram_slot_lock(zram, index);
-		if (!zram_allocated(zram, index) ||
-			  !zram_test_flag(zram, index, ZRAM_IDLE)) {
-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-			zram_clear_flag(zram, index, ZRAM_IDLE);
-			goto next;
-		}
-
-		zram_free_page(zram, index);
-		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
-		zram_set_flag(zram, index, ZRAM_WB);
-		zram_set_element(zram, index, blk_idx);
 		blk_idx = 0;
-		atomic64_inc(&zram->stats.pages_stored);
-		spin_lock(&zram->wb_limit_lock);
-		if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
-			zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
-		spin_unlock(&zram->wb_limit_lock);
+		batch_nr++;
+		if (batch_nr == ZRAM_WB_BATCH)
+			zram_wb_flush_batch(zram, &batch, &batch_nr, &ret);
+		continue;
+
 next:
 		zram_slot_unlock(zram, index);
 	}
 
 	if (blk_idx)
 		free_block_bdev(zram, blk_idx);
-	__free_page(page);
+	zram_wb_flush_batch(zram, &batch, &batch_nr, &ret);
+
 release_init_lock:
 	up_read(&zram->init_lock);
 
