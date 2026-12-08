@@ -98,7 +98,7 @@ static const struct zms_backing_ops hddc_zcomp_backing = {
 	.read_commit	= hddc_zcomp_read_commit,
 };
 
-static int hddc_zcomp_lazy_init(void)
+static int hddc_zcomp_backend_init(void)
 {
 	int ret;
 
@@ -176,10 +176,8 @@ static int hddc_zcomp_compress(struct crypto_tfm *tfm, const u8 *src,
 
 	if (slen != PAGE_SIZE || *dlen < sizeof(tok))
 		return -EINVAL;
-
-	ret = hddc_zcomp_lazy_init();
-	if (ret)
-		return ret;
+	if (!READ_ONCE(hddc_zcomp_ready))
+		return -EAGAIN;
 
 	if (!strcmp(name, "lz4-hddc")) {
 		base = hddc_lz4;
@@ -233,6 +231,8 @@ static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 		return -EINVAL;
 	if (le32_to_cpu(tok->magic) != HDDC_ZCOMP_MAGIC)
 		return -EINVAL;
+	if (!READ_ONCE(hddc_zcomp_ready))
+		return -EAGAIN;
 
 	if (tok->algo == HDDC_ALGO_LZ4)
 		base = hddc_lz4;
@@ -243,9 +243,6 @@ static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 
 	id = le32_to_cpu(tok->obj_id);
 
-	ret = hddc_zcomp_lazy_init();
-	if (ret)
-		return ret;
 
 	cbuf = kmalloc(PAGE_SIZE, GFP_NOFS);
 	if (!cbuf)
@@ -294,13 +291,19 @@ static int __init hddc_zcomp_init(void)
 {
 	int ret;
 
+	ret = hddc_zcomp_backend_init();
+	if (ret)
+		return ret;
+
 	ret = crypto_register_alg(&hddc_zstd_alg);
 	if (ret)
 		return ret;
 	ret = crypto_register_alg(&hddc_lz4_alg);
-	if (ret)
+	if (ret) {
 		crypto_unregister_alg(&hddc_zstd_alg);
-	return ret;
+		return ret;
+	}
+	return 0;
 }
 
 static void __exit hddc_zcomp_exit(void)
