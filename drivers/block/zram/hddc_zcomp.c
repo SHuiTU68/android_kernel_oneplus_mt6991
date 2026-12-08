@@ -263,6 +263,8 @@ out:
 	return ret;
 }
 
+static int hddc_zcomp_tfm_init(struct crypto_tfm *tfm);
+
 static struct crypto_alg hddc_zstd_alg = {
 	.cra_name		= "zstd-hddc",
 	.cra_driver_name	= "hddc-zstd",
@@ -273,6 +275,7 @@ static struct crypto_alg hddc_zstd_alg = {
 		.coa_decompress	= hddc_zcomp_decompress,
 	},
 	.cra_module		= THIS_MODULE,
+	.cra_init		= hddc_zcomp_tfm_init,
 };
 
 static struct crypto_alg hddc_lz4_alg = {
@@ -285,15 +288,17 @@ static struct crypto_alg hddc_lz4_alg = {
 		.coa_decompress	= hddc_zcomp_decompress,
 	},
 	.cra_module		= THIS_MODULE,
+	.cra_init		= hddc_zcomp_tfm_init,
 };
+
+static int hddc_zcomp_tfm_init(struct crypto_tfm *tfm)
+{
+	return hddc_zcomp_backend_init();
+}
 
 static int __init hddc_zcomp_init(void)
 {
 	int ret;
-
-	ret = hddc_zcomp_backend_init();
-	if (ret)
-		return ret;
 
 	ret = crypto_register_alg(&hddc_zstd_alg);
 	if (ret)
