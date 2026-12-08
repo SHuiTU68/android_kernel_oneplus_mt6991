@@ -737,14 +737,13 @@ static int hddc_crypto_compress(const void *page, size_t page_len,
 	unsigned int len = buf_len;
 	int ret;
 
-	ret = kcompressd_submit(&job, 1000);
-	if (!ret) {
-		*out_len = job.out_len;
-		return 0;
-	}
-	if (ret != -EBUSY && ret != -ETIMEDOUT)
-		return ret;
-
+	/*
+	 * Do not hand swap writeback compression to kcompressd: the
+	 * kcompressd workers can themselves enter reclaim and swap back
+	 * into zmsb, deadlocking all zmsb tags.  Compress synchronously in
+	 * the zmsb worker (which runs under memalloc_noio).
+	 */
+	(void)job;
 	tfm = crypto_alloc_comp(alg, 0, 0);
 	if (IS_ERR(tfm))
 		return PTR_ERR(tfm);
