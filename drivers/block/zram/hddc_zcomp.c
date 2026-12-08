@@ -19,7 +19,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
-#include <crypto/internal/comp.h>
+#include <crypto/algapi.h>
 
 #include "../../../mm/zms/zms.h"
 #include "../../../mm/zms/hddc.h"
@@ -142,7 +142,7 @@ err:
 	return ret;
 }
 
-static int hddc_zcomp_compress(struct crypto_comp *tfm, const u8 *src,
+static int hddc_zcomp_compress(struct crypto_tfm *tfm, const u8 *src,
 			       unsigned int slen, u8 *dst,
 			       unsigned int *dlen)
 {
@@ -186,7 +186,7 @@ out:
 	return ret;
 }
 
-static int hddc_zcomp_decompress(struct crypto_comp *tfm, const u8 *src,
+static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 				 unsigned int slen, u8 *dst,
 				 unsigned int *dlen)
 {
@@ -225,25 +225,26 @@ out:
 	return ret;
 }
 
-static struct crypto_comp_alg hddc_zcomp_alg = {
-	.base = {
-		.cra_name		= "hddc",
-		.cra_driver_name	= "hddc-zms",
-		.cra_priority		= 300,
-		.cra_module		= THIS_MODULE,
+static struct crypto_alg hddc_zcomp_alg = {
+	.cra_name		= "hddc",
+	.cra_driver_name	= "hddc-zms",
+	.cra_priority		= 300,
+	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
+	.cra_compress		= {
+		.coa_compress	= hddc_zcomp_compress,
+		.coa_decompress	= hddc_zcomp_decompress,
 	},
-	.compress	= hddc_zcomp_compress,
-	.decompress	= hddc_zcomp_decompress,
+	.cra_module		= THIS_MODULE,
 };
 
 static int __init hddc_zcomp_init(void)
 {
-	return crypto_register_comp(&hddc_zcomp_alg);
+	return crypto_register_alg(&hddc_zcomp_alg);
 }
 
 static void __exit hddc_zcomp_exit(void)
 {
-	crypto_unregister_comp(&hddc_zcomp_alg);
+	crypto_unregister_alg(&hddc_zcomp_alg);
 	if (hddc_zcomp_ready) {
 		crypto_free_comp(hddc_zstd);
 		hddc_destroy(&hddc_ctx);
