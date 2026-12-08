@@ -22,6 +22,7 @@
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include "hddc.h"
 #include "zms.h"
 #include <linux/swap.h>
@@ -201,21 +202,26 @@ out:
 	return ret;
 }
 
-static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
-				  const struct blk_mq_queue_data *bd)
+struct zmsb_rq_work {
+	struct work_struct work;
+	struct request *rq;
+};
+
+static struct workqueue_struct *zmsb_wq;
+
+static void zmsb_rq_work_fn(struct work_struct *work)
 {
-	struct request *rq = bd->rq;
+	struct zmsb_rq_work *w = container_of(work, struct zmsb_rq_work, work);
+	struct request *rq = w->rq;
 	struct zmsb_dev *dev = rq->q->queuedata;
 	struct bio *bio;
 	blk_status_t status = BLK_STS_OK;
 
 	if (!dev) {
 		blk_mq_end_request(rq, BLK_STS_IOERR);
-		return BLK_STS_OK;
+		return;
 	}
 
-	blk_mq_start_request(rq);
-	{
 	unsigned int noio_flags = memalloc_noio_save();
 
 	pr_info_ratelimited("zmsb rq op=%d sector=%llu\n", req_op(rq), (unsigned long long)blk_rq_pos(rq));
@@ -281,6 +287,32 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	memalloc_noio_restore(noio_flags);
 	blk_mq_end_request(rq, status);
+	kfree(w);
+}
+
+static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
+				  const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	struct zmsb_dev *dev = rq->q->queuedata;
+	struct zmsb_rq_work *w;
+
+	if (!dev) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+
+	w = kmalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+	INIT_WORK(&w->work, zmsb_rq_work_fn);
+	w->rq = rq;
+	blk_mq_start_request(rq);
+	if (!queue_work(zmsb_wq, &w->work)) {
+		kfree(w);
+		blk_mq_end_request(rq, BLK_STS_IOERR);
 	}
 	return BLK_STS_OK;
 }
@@ -309,6 +341,12 @@ static int zmsb_probe(void)
 	max_blocks = (zmsb_mb << 20) / ZMSB_BLOCK_SIZE;
 	if (!max_blocks)
 		return -EINVAL;
+
+	if (!zmsb_wq) {
+		zmsb_wq = alloc_workqueue("zmsb", WQ_UNBOUND | WQ_MEM_RECLAIM, 32);
+		if (!zmsb_wq)
+			return -ENOMEM;
+	}
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	mutex_init(&dev->lock);
@@ -425,6 +463,10 @@ static void __exit zmsb_exit(void)
 	vfree(dev->store);
 	kfree(dev);
 	zmsb = NULL;
+	if (zmsb_wq) {
+		destroy_workqueue(zmsb_wq);
+		zmsb_wq = NULL;
+	}
 }
 
 
