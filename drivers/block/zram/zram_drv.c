@@ -840,10 +840,7 @@ static ssize_t writeback_store(struct device *dev,
 	copy = kmalloc(len + 1, GFP_KERNEL);
 	if (!copy)
 		return -ENOMEM;
-	if (copy_from_user(copy, buf, len)) {
-		kfree(copy);
-		return -EFAULT;
-	}
+	memcpy(copy, buf, len);
 	copy[len] = '\0';
 
 	memset(&wb, 0, sizeof(wb));
