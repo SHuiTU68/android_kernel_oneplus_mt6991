@@ -555,6 +555,48 @@ out:
 	return ret;
 }
 
+/*
+ * Raw-only store used by zmsb swap writeback.  Skipping the alias/delta
+ * scan is essential: the scan is O(live slots) per 4K page and with
+ * queue_depth=32 it can pin every blk-mq tag in CPU-bound work.
+ */
+int hddc_store_raw(struct hddc_dev *hdev, u32 obj_id, const void *data,
+		   size_t len)
+{
+	struct hddc_slot *s;
+	u32 crc;
+	int ret;
+
+	if (!hdev || !data || !len || len > ZMS_DATA_CAP)
+		return -EINVAL;
+
+	crc = crc32(0, data, len);
+	mutex_lock(&hdev->lock);
+	ret = zms_store(hdev->zms, obj_id, data, len);
+	if (ret)
+		goto out;
+	ret = zms_flush(hdev->zms);
+	if (ret) {
+		zms_evict(hdev->zms, obj_id);
+		goto out;
+	}
+	s = hddc_alloc_slot(hdev, obj_id);
+	if (!s) {
+		zms_evict(hdev->zms, obj_id);
+		ret = -ENOSPC;
+		goto out;
+	}
+	s->kind = HDDC_RAW;
+	s->len = (u16)len;
+	s->crc = crc;
+	hddc_slot_seal(s);
+	atomic64_inc(&hdev->stats.raw_stores);
+	ret = 0;
+out:
+	mutex_unlock(&hdev->lock);
+	return ret;
+}
+
 int hddc_load_len(struct hddc_dev *hdev, u32 obj_id, void *buf, size_t len,
 		     size_t *out_len)
 {
@@ -756,7 +798,8 @@ static int hddc_crypto_compress(const void *page, size_t page_len,
 }
 
 int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
-			size_t page_len, const char *alg, size_t *clen)
+			size_t page_len, const char *alg, bool dedup,
+			size_t *clen)
 {
 	unsigned int buf_len = ZMS_DATA_CAP + 1024;
 	unsigned int out_len = 0;
@@ -781,7 +824,10 @@ int hddc_compress_store(struct hddc_dev *hdev, u32 obj_id, const void *page,
 		goto out_buf;
 	}
 
-	ret = hddc_store(hdev, obj_id, buf, out_len);
+	if (dedup)
+		ret = hddc_store(hdev, obj_id, buf, out_len);
+	else
+		ret = hddc_store_raw(hdev, obj_id, buf, out_len);
 	if (!ret && clen)
 		*clen = out_len;
 out_buf:
