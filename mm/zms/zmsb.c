@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include "hddc.h"
@@ -214,7 +215,10 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 	}
 
 	blk_mq_start_request(rq);
-	pr_info("zmsb rq op=%d sector=%llu\n", req_op(rq), (unsigned long long)blk_rq_pos(rq));
+	{
+	unsigned int noio_flags = memalloc_noio_save();
+
+	pr_info_ratelimited("zmsb rq op=%d sector=%llu\n", req_op(rq), (unsigned long long)blk_rq_pos(rq));
 
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
 		struct bio_vec bv;
@@ -275,7 +279,9 @@ static blk_status_t zmsb_queue_rq(struct blk_mq_hw_ctx *hctx,
 			break;
 	}
 
+	memalloc_noio_restore(noio_flags);
 	blk_mq_end_request(rq, status);
+	}
 	return BLK_STS_OK;
 }
 
@@ -330,7 +336,7 @@ static int zmsb_probe(void)
 
 	dev->tag_set.ops = &zmsb_mq_ops;
 	dev->tag_set.nr_hw_queues = 1;
-	dev->tag_set.queue_depth = 1;
+	dev->tag_set.queue_depth = 32;
 	dev->tag_set.numa_node = NUMA_NO_NODE;
 	dev->tag_set.flags = BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING;
 	dev->tag_set.driver_data = dev;
