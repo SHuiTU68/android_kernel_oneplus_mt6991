@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * hddc_zcomp - zram compression backend backed by ZMS/HDDC.
+ * hddc_zcomp - zram compression backends backed by ZMS/HDDC.
  *
- * The zram device remains a normal zram device.  zcomp hands us a page,
- * we compress it with zstd, store the compressed stream in HDDC (alias/
- * delta dedup), and return an 8-byte token.  zram stores that token in
- * zsmalloc.  Decompression resolves the token back to the stream, inflates
- * it with zstd and returns the original page.
+ * Provides two zram compression algorithms:
+ *   zstd-hddc : zstd compress, then HDDC alias/delta dedup
+ *   lz4-hddc  : lz4 compress, then HDDC alias/delta dedup
+ *
+ * The zram device remains a normal zram device. zcomp hands us a page; we
+ * compress it with the selected base algorithm, store the compressed stream
+ * in HDDC (alias/delta dedup) and return a small token. zram stores that
+ * token in zsmalloc. Decompression resolves the token and inflates it.
  *
  * This deliberately does not create a block device and does not touch the
- * swap path.  Only the zcomp algorithm changes.
+ * swap path.
  */
 #include <linux/atomic.h>
 #include <linux/crypto.h>
@@ -29,25 +32,31 @@
 #define HDDC_ZCOMP_SLOTS	262144U
 #define HDDC_ZCOMP_BATCH	8U
 
+#define HDDC_ALGO_ZSTD		1
+#define HDDC_ALGO_LZ4		2
+
 struct hddc_zcomp_token {
 	__le32	magic;
 	__le32	obj_id;
+	u8	algo;
+	u8	pad[3];
 } __packed;
 
 static struct zms_dev hddc_zms;
 static struct hddc_dev hddc_ctx;
 static struct crypto_comp *hddc_zstd;
+static struct crypto_comp *hddc_lz4;
 static DEFINE_MUTEX(hddc_zcomp_lock);
 static bool hddc_zcomp_ready;
 static atomic_t hddc_obj_id = ATOMIC_INIT(1);
-static void *hddc_store;
+static void *hddc_mem;
 static unsigned long *hddc_commit;
 
 static int hddc_zcomp_read(void *ctx, u32 block_id, void *buf, size_t len)
 {
 	if (block_id >= HDDC_ZCOMP_BLOCKS || len != ZMS_BLOCK_SIZE)
 		return -EINVAL;
-	memcpy(buf, (u8 *)hddc_store + (size_t)block_id * ZMS_BLOCK_SIZE,
+	memcpy(buf, (u8 *)hddc_mem + (size_t)block_id * ZMS_BLOCK_SIZE,
 	       ZMS_BLOCK_SIZE);
 	return 0;
 }
@@ -57,7 +66,7 @@ static int hddc_zcomp_write(void *ctx, u32 block_id, const void *buf,
 {
 	if (block_id >= HDDC_ZCOMP_BLOCKS || len != ZMS_BLOCK_SIZE)
 		return -EINVAL;
-	memcpy((u8 *)hddc_store + (size_t)block_id * ZMS_BLOCK_SIZE,
+	memcpy((u8 *)hddc_mem + (size_t)block_id * ZMS_BLOCK_SIZE,
 	       buf, ZMS_BLOCK_SIZE);
 	return 0;
 }
@@ -101,10 +110,10 @@ static int hddc_zcomp_lazy_init(void)
 		return 0;
 	}
 
-	hddc_store = vzalloc((size_t)HDDC_ZCOMP_BLOCKS * ZMS_BLOCK_SIZE);
+	hddc_mem = vzalloc((size_t)HDDC_ZCOMP_BLOCKS * ZMS_BLOCK_SIZE);
 	hddc_commit = kcalloc(BITS_TO_LONGS(HDDC_ZCOMP_BLOCKS), sizeof(long),
 			      GFP_KERNEL);
-	if (!hddc_store || !hddc_commit) {
+	if (!hddc_mem || !hddc_commit) {
 		ret = -ENOMEM;
 		goto err;
 	}
@@ -125,18 +134,28 @@ static int hddc_zcomp_lazy_init(void)
 		goto err_hddc;
 	}
 
+	hddc_lz4 = crypto_alloc_comp("lz4", 0, 0);
+	if (IS_ERR(hddc_lz4)) {
+		ret = PTR_ERR(hddc_lz4);
+		hddc_lz4 = NULL;
+		goto err_zstd;
+	}
+
 	hddc_zcomp_ready = true;
 	mutex_unlock(&hddc_zcomp_lock);
 	return 0;
 
+err_zstd:
+	crypto_free_comp(hddc_zstd);
+	hddc_zstd = NULL;
 err_hddc:
 	hddc_destroy(&hddc_ctx);
 err_zms:
 	zms_destroy(&hddc_zms);
 err:
-	vfree(hddc_store);
+	vfree(hddc_mem);
 	kfree(hddc_commit);
-	hddc_store = NULL;
+	hddc_mem = NULL;
 	hddc_commit = NULL;
 	mutex_unlock(&hddc_zcomp_lock);
 	return ret;
@@ -147,6 +166,8 @@ static int hddc_zcomp_compress(struct crypto_tfm *tfm, const u8 *src,
 			       unsigned int *dlen)
 {
 	struct hddc_zcomp_token tok;
+	struct crypto_comp *base;
+	const char *name = tfm->__crt_alg->cra_name;
 	unsigned int clen = PAGE_SIZE;
 	void *cbuf;
 	u32 id;
@@ -159,11 +180,19 @@ static int hddc_zcomp_compress(struct crypto_tfm *tfm, const u8 *src,
 	if (ret)
 		return ret;
 
+	if (!strcmp(name, "lz4-hddc")) {
+		base = hddc_lz4;
+		tok.algo = HDDC_ALGO_LZ4;
+	} else {
+		base = hddc_zstd;
+		tok.algo = HDDC_ALGO_ZSTD;
+	}
+
 	cbuf = kmalloc(PAGE_SIZE, GFP_NOFS);
 	if (!cbuf)
 		return -ENOMEM;
 
-	ret = crypto_comp_compress(hddc_zstd, src, PAGE_SIZE, cbuf, &clen);
+	ret = crypto_comp_compress(base, src, PAGE_SIZE, cbuf, &clen);
 	if (ret)
 		goto out;
 
@@ -175,6 +204,7 @@ static int hddc_zcomp_compress(struct crypto_tfm *tfm, const u8 *src,
 	if (ret)
 		goto out;
 
+	memset(&tok, 0, sizeof(tok));
 	tok.magic = cpu_to_le32(HDDC_ZCOMP_MAGIC);
 	tok.obj_id = cpu_to_le32(id);
 	memcpy(dst, &tok, sizeof(tok));
@@ -191,7 +221,9 @@ static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 				 unsigned int *dlen)
 {
 	const struct hddc_zcomp_token *tok = (const void *)src;
-	unsigned int clen = 0, out = PAGE_SIZE;
+	struct crypto_comp *base;
+	size_t clen = 0;
+	unsigned int out = PAGE_SIZE;
 	void *cbuf;
 	u32 id;
 	int ret;
@@ -200,6 +232,14 @@ static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 		return -EINVAL;
 	if (le32_to_cpu(tok->magic) != HDDC_ZCOMP_MAGIC)
 		return -EINVAL;
+
+	if (tok->algo == HDDC_ALGO_LZ4)
+		base = hddc_lz4;
+	else if (tok->algo == HDDC_ALGO_ZSTD)
+		base = hddc_zstd;
+	else
+		return -EINVAL;
+
 	id = le32_to_cpu(tok->obj_id);
 
 	ret = hddc_zcomp_lazy_init();
@@ -214,7 +254,7 @@ static int hddc_zcomp_decompress(struct crypto_tfm *tfm, const u8 *src,
 	if (ret)
 		goto out;
 
-	ret = crypto_comp_decompress(hddc_zstd, cbuf, clen, dst, &out);
+	ret = crypto_comp_decompress(base, cbuf, clen, dst, &out);
 	if (!ret && out != PAGE_SIZE)
 		ret = -EINVAL;
 	if (!ret)
@@ -225,9 +265,21 @@ out:
 	return ret;
 }
 
-static struct crypto_alg hddc_zcomp_alg = {
-	.cra_name		= "hddc",
-	.cra_driver_name	= "hddc-zms",
+static struct crypto_alg hddc_zstd_alg = {
+	.cra_name		= "zstd-hddc",
+	.cra_driver_name	= "hddc-zstd",
+	.cra_priority		= 300,
+	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
+	.cra_compress		= {
+		.coa_compress	= hddc_zcomp_compress,
+		.coa_decompress	= hddc_zcomp_decompress,
+	},
+	.cra_module		= THIS_MODULE,
+};
+
+static struct crypto_alg hddc_lz4_alg = {
+	.cra_name		= "lz4-hddc",
+	.cra_driver_name	= "hddc-lz4",
 	.cra_priority		= 300,
 	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
 	.cra_compress		= {
@@ -239,17 +291,27 @@ static struct crypto_alg hddc_zcomp_alg = {
 
 static int __init hddc_zcomp_init(void)
 {
-	return crypto_register_alg(&hddc_zcomp_alg);
+	int ret;
+
+	ret = crypto_register_alg(&hddc_zstd_alg);
+	if (ret)
+		return ret;
+	ret = crypto_register_alg(&hddc_lz4_alg);
+	if (ret)
+		crypto_unregister_alg(&hddc_zstd_alg);
+	return ret;
 }
 
 static void __exit hddc_zcomp_exit(void)
 {
-	crypto_unregister_alg(&hddc_zcomp_alg);
+	crypto_unregister_alg(&hddc_lz4_alg);
+	crypto_unregister_alg(&hddc_zstd_alg);
 	if (hddc_zcomp_ready) {
+		crypto_free_comp(hddc_lz4);
 		crypto_free_comp(hddc_zstd);
 		hddc_destroy(&hddc_ctx);
 		zms_destroy(&hddc_zms);
-		vfree(hddc_store);
+		vfree(hddc_mem);
 		kfree(hddc_commit);
 		hddc_zcomp_ready = false;
 	}
