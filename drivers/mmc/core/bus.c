@@ -423,8 +423,8 @@ void mmc_remove_card(struct mmc_card *card)
 			sdlock->sysfs_remove(card->host, card);
 #endif
 		device_del(&card->dev);
-		of_node_put(card->dev.of_node);
 	}
+	of_node_put(card->dev.of_node);
 
 	if (host->cqe_enabled) {
 		host->cqe_ops->cqe_disable(host);
