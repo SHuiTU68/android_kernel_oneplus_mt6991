@@ -14,8 +14,23 @@
 #include <linux/vmalloc.h>
 
 #include "zcomp.h"
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+#include "lz4kds.h"
+#endif
+
+#define ZCOMP_KDS_NAME "lz4kds"
+
+static inline bool zcomp_alg_is_kds(const char *name)
+{
+	if (!IS_ENABLED(CONFIG_ZRAM_LZ4KDS) || !name)
+		return false;
+	return strcmp(name, ZCOMP_KDS_NAME) == 0;
+}
 
 static const char * const backends[] = {
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	ZCOMP_KDS_NAME,
+#endif
 #if IS_ENABLED(CONFIG_CRYPTO_LZO)
 	"lzo",
 	"lzo-rle",
@@ -49,6 +64,18 @@ static void zcomp_strm_free(struct zcomp_strm *zstrm)
  */
 static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
 {
+	zstrm->kds = comp->kds;
+	if (comp->kds) {
+		/*
+		 * LZ4KDS 使用内置 LZ4KD 编解码器与 SDDC 跨页层，
+		 * 不申请 crypto tfm，仅保留 2 页暂存缓冲。
+		 */
+		zstrm->tfm = NULL;
+		zstrm->buffer = vzalloc(2 * PAGE_SIZE);
+		if (!zstrm->buffer)
+			return -ENOMEM;
+		return 0;
+	}
 	zstrm->tfm = crypto_alloc_comp(comp->name, 0, 0);
 	/*
 	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
@@ -64,6 +91,9 @@ static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
 
 bool zcomp_available_algorithm(const char *comp)
 {
+	if (zcomp_alg_is_kds(comp))
+		return true;
+
 	/*
 	 * Crypto does not ignore a trailing new line symbol,
 	 * so make sure you don't supply a string containing
@@ -118,6 +148,18 @@ void zcomp_stream_put(struct zcomp *comp)
 int zcomp_compress(struct zcomp_strm *zstrm,
 		const void *src, unsigned int *dst_len)
 {
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	if (zstrm->kds) {
+		int n = lz4kds_encode_page(src, PAGE_SIZE, zstrm->buffer,
+					   2 * PAGE_SIZE);
+
+		if (n <= 0)
+			return -EINVAL;
+		*dst_len = (unsigned int)n;
+		return 0;
+	}
+#endif
+
 	/*
 	 * Our dst memory (zstrm->buffer) is always `2 * PAGE_SIZE' sized
 	 * because sometimes we can endup having a bigger compressed data
@@ -142,6 +184,12 @@ int zcomp_compress(struct zcomp_strm *zstrm,
 int zcomp_decompress(struct zcomp_strm *zstrm,
 		const void *src, unsigned int src_len, void *dst)
 {
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	/* KDS 槽位由 lz4kds_read_page() 处理，不应走到通用解压路径 */
+	if (zstrm->kds)
+		return -EOPNOTSUPP;
+#endif
+
 	unsigned int dst_len = PAGE_SIZE;
 
 	return crypto_comp_decompress(zstrm->tfm,
@@ -192,6 +240,11 @@ cleanup:
 	return ret;
 }
 
+bool zcomp_is_kds(const struct zcomp *comp)
+{
+	return comp && comp->kds;
+}
+
 void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
@@ -225,6 +278,7 @@ struct zcomp *zcomp_create(const char *alg)
 		return ERR_PTR(-ENOMEM);
 
 	comp->name = alg;
+	comp->kds = zcomp_alg_is_kds(alg);
 	error = zcomp_init(comp);
 	if (error) {
 		kfree(comp);

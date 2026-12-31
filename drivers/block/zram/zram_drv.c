@@ -35,6 +35,9 @@
 #include <linux/part_stat.h>
 
 #include "zram_drv.h"
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+#include "lz4kds.h"
+#endif
 
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
@@ -154,6 +157,39 @@ static inline bool zram_allocated(struct zram *zram, u32 index)
 			zram_test_flag(zram, index, ZRAM_SAME) ||
 			zram_test_flag(zram, index, ZRAM_WB);
 }
+
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+/*
+ * LZ4KDS 后端使用的表访问包装。
+ * 调用者需持有对应槽位锁，或持有 KDS 锁并确认元数据处于 NONE/REF 态。
+ */
+unsigned long zram_kds_get_handle(struct zram *zram, u32 index)
+{
+	return zram_get_handle(zram, index);
+}
+
+u32 zram_kds_get_obj_size(struct zram *zram, u32 index)
+{
+	return (u32)zram_get_obj_size(zram, index);
+}
+
+void zram_kds_set_payload(struct zram *zram, u32 index, unsigned long handle,
+			  u32 len)
+{
+	zram_set_handle(zram, index, handle);
+	zram_set_obj_size(zram, index, len);
+}
+
+void zram_kds_slot_lock(struct zram *zram, u32 index)
+{
+	zram_slot_lock(zram, index);
+}
+
+void zram_kds_slot_unlock(struct zram *zram, u32 index)
+{
+	zram_slot_unlock(zram, index);
+}
+#endif
 
 #if PAGE_SIZE != 4096
 static inline bool is_partial_io(struct bio_vec *bvec)
@@ -1035,6 +1071,14 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	/* LZ4KDS 依赖整设备槽位表，只能作为主压缩算法 */
+	if (prio != ZRAM_PRIMARY_COMP && strcmp(compressor, "lz4kds") == 0) {
+		kfree(compressor);
+		return -EINVAL;
+	}
+#endif
+
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
 		up_write(&zram->init_lock);
@@ -1246,6 +1290,16 @@ static DEVICE_ATTR_RO(bd_stat);
 #endif
 static DEVICE_ATTR_RO(debug_stat);
 
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+static ssize_t kds_stat_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return lz4kds_stat_show(zram, buf);
+}
+static DEVICE_ATTR_RO(kds_stat);
+#endif
 static void zram_meta_free(struct zram *zram, u64 disksize)
 {
 	size_t num_pages = disksize >> PAGE_SHIFT;
@@ -1254,9 +1308,20 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 	if (!zram->table)
 		return;
 
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	/* 先停掉 KDS 后台 worker，避免与逐槽释放并发 */
+	lz4kds_stop(zram->kds);
+#endif
+
 	/* Free all pages that are still in this zram device */
 	for (index = 0; index < num_pages; index++)
 		zram_free_page(zram, index);
+
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	/* 所有槽位已释放：孤儿引用应全部回收，此时再销毁 KDS 元数据 */
+	lz4kds_destroy(zram->kds, zram);
+	zram->kds = NULL;
+#endif
 
 	zs_destroy_pool(zram->mem_pool);
 	vfree(zram->table);
@@ -1329,6 +1394,21 @@ static void zram_free_page(struct zram *zram, size_t index)
 	if (!handle)
 		return;
 
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	if (zram->kds) {
+		/*
+		 * KDS 槽位：由 lz4kds_slot_free() 统一释放引用/转交孤儿/回收载荷
+		 * 并同步 compr_data_size；这里只做槽位级计数与表项清理。
+		 */
+		lz4kds_slot_free(zram, index, handle,
+				 (u32)zram_get_obj_size(zram, index));
+		atomic64_dec(&zram->stats.pages_stored);
+		zram_set_handle(zram, index, 0);
+		zram_set_obj_size(zram, index, 0);
+		return;
+	}
+#endif
+
 	zs_free(zram->mem_pool, handle);
 
 	atomic64_sub(zram_get_obj_size(zram, index),
@@ -1368,6 +1448,17 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	}
 
 	size = zram_get_obj_size(zram, index);
+
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	if (zram->kds) {
+		void *kdst = kmap_atomic(page);
+
+		ret = lz4kds_read_page(zram, index, handle, (u32)size, kdst);
+		kunmap_atomic(kdst);
+		if (ret != -ENOENT)
+			return ret;
+	}
+#endif
 
 	if (size != PAGE_SIZE) {
 		prio = zram_get_priority(zram, index);
@@ -1455,6 +1546,9 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	struct zcomp_strm *zstrm;
 	unsigned long element = 0;
 	enum zram_pageflags flags = 0;
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	bool kds_work = false;
+#endif
 
 	mem = kmap_atomic(page);
 	if (page_same_filled(mem, &element)) {
@@ -1563,8 +1657,18 @@ out:
 	}  else {
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+		if (zram->kds)
+			kds_work = lz4kds_slot_store(zram, index,
+						     (u32)comp_len,
+						     comp_len == PAGE_SIZE);
+#endif
 	}
 	zram_slot_unlock(zram, index);
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	if (kds_work)
+		lz4kds_schedule(zram);
+#endif
 
 	/* Update stats */
 	atomic64_inc(&zram->stats.pages_stored);
@@ -1762,6 +1866,12 @@ static ssize_t recompress_store(struct device *dev,
 	unsigned long index;
 	struct page *page;
 	ssize_t ret;
+
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	/* KDS 槽位的载荷由跨页层管理，不支持二次重压缩 */
+	if (zram->kds)
+		return -EOPNOTSUPP;
+#endif
 
 	args = skip_spaces(buf);
 	while (*args) {
@@ -2098,6 +2208,18 @@ static ssize_t disksize_store(struct device *dev,
 		zram->comps[prio] = comp;
 		zram->num_active_comps++;
 	}
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	if (zram->comps[ZRAM_PRIMARY_COMP] &&
+	    zcomp_is_kds(zram->comps[ZRAM_PRIMARY_COMP])) {
+		zram->kds = lz4kds_create(zram,
+					  (u32)(disksize >> PAGE_SHIFT));
+		if (!zram->kds) {
+			pr_err("Cannot initialise lz4kds metadata\n");
+			err = -ENOMEM;
+			goto out_free_comps;
+		}
+	}
+#endif
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 	up_write(&zram->init_lock);
@@ -2236,6 +2358,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_bd_stat.attr,
 #endif
 	&dev_attr_debug_stat.attr,
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	&dev_attr_kds_stat.attr,
+#endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,
@@ -2483,9 +2608,20 @@ static int __init zram_init(void)
 	if (ret < 0)
 		return ret;
 
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	ret = lz4kds_init();
+	if (ret) {
+		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
+		return ret;
+	}
+#endif
+
 	ret = class_register(&zram_control_class);
 	if (ret) {
 		pr_err("Unable to register zram-control class\n");
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+		lz4kds_exit();
+#endif
 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 		return ret;
 	}
@@ -2495,6 +2631,9 @@ static int __init zram_init(void)
 	if (zram_major <= 0) {
 		pr_err("Unable to get major number\n");
 		class_unregister(&zram_control_class);
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+		lz4kds_exit();
+#endif
 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 		return -EBUSY;
 	}
@@ -2512,12 +2651,18 @@ static int __init zram_init(void)
 
 out_error:
 	destroy_devices();
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	lz4kds_exit();
+#endif
 	return ret;
 }
 
 static void __exit zram_exit(void)
 {
 	destroy_devices();
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	lz4kds_exit();
+#endif
 }
 
 module_init(zram_init);

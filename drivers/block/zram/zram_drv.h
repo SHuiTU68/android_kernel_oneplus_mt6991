@@ -127,6 +127,10 @@ struct zram {
 	 * zram is claimed so open request will be failed
 	 */
 	bool claim; /* Protected by disk->open_mutex */
+#ifdef CONFIG_ZRAM_LZ4KDS
+	/* LZ4KDS SDDC 元数据；仅当主压缩算法为 "lz4kds" 且设备已初始化时非空 */
+	struct lz4kds_dev *kds;
+#endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	struct file *backing_dev;
 	spinlock_t wb_limit_lock;

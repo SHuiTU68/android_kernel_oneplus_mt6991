@@ -13,6 +13,8 @@ struct zcomp_strm {
 	/* compression/decompression buffer */
 	void *buffer;
 	struct crypto_comp *tfm;
+	/* true: 使用 LZ4KDS 内置后端（不经过 crypto API） */
+	bool kds;
 };
 
 /* dynamic per-device compression frontend */
@@ -20,6 +22,7 @@ struct zcomp {
 	struct zcomp_strm __percpu *stream;
 	const char *name;
 	struct hlist_node node;
+	bool kds;
 };
 
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node);
@@ -40,4 +43,5 @@ int zcomp_decompress(struct zcomp_strm *zstrm,
 		const void *src, unsigned int src_len, void *dst);
 
 bool zcomp_set_max_streams(struct zcomp *comp, int num_strm);
+bool zcomp_is_kds(const struct zcomp *comp);
 #endif /* _ZCOMP_H_ */
