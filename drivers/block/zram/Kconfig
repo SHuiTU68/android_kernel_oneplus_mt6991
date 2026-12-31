@@ -44,6 +44,10 @@ config ZRAM_DEF_COMP_842
 	bool "842"
 	depends on CRYPTO_842
 
+config ZRAM_DEF_COMP_LZ4KDS
+	bool "lz4kds"
+	depends on ZRAM_LZ4KDS
+
 endchoice
 
 config ZRAM_DEF_COMP
@@ -54,6 +58,28 @@ config ZRAM_DEF_COMP
 	default "lzo" if ZRAM_DEF_COMP_LZO
 	default "lz4hc" if ZRAM_DEF_COMP_LZ4HC
 	default "842" if ZRAM_DEF_COMP_842
+	default "lz4kds" if ZRAM_DEF_COMP_LZ4KDS
+
+config ZRAM_LZ4KDS
+	bool "LZ4KDS SDDC cross-page dedup/delta compression backend"
+	depends on ZRAM
+	help
+	  Add the "lz4kds" zram compression backend, which combines the LZ4KD
+	  page codec with a resident SDDC layer: four-state slots
+	  (NONE/REF/ALIAS/DELTA), immutable reference objects with
+	  id+generation cookies, exact/sample dual indexes, a deferred
+	  observation worker that turns duplicate pages into ALIAS references
+	  and similar pages into DELTA wires against a reference stream.
+
+	  Select it at runtime via
+	      echo lz4kds > /sys/block/zram0/comp_algorithm
+	  before setting disksize, or make it the default with
+	  ZRAM_DEF_COMP_LZ4KDS.
+
+	  Requires a 4 KiB page size. Writeback is supported (pages are
+	  written back decompressed); device recompression is disabled while
+	  lz4kds is active. Statistics are exported via
+	  /sys/block/zram0/kds_stat.
 
 config ZRAM_WRITEBACK
        bool "Write back incompressible or idle page to backing device"
