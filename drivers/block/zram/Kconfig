@@ -81,6 +81,18 @@ config ZRAM_LZ4KDS
 	  lz4kds is active. Statistics are exported via
 	  /sys/block/zram0/kds_stat.
 
+config ZRAM_LZ4KDS_ZS_OBJ_API
+	bool "LZ4KDS: support the new zsmalloc object read/write API"
+	depends on ZRAM_LZ4KDS
+	help
+	  Select this when zsmalloc provides the zs_obj_read_sg_begin() /
+	  zs_obj_read_sg_end() / zs_obj_write() interface and a 4-argument
+	  zs_malloc() instead of zs_map_object() / zs_unmap_object(), for
+	  example after applying the zsmalloc backport patch.
+
+	  With this option LZ4KDS reads zsmalloc objects through a
+	  per-CPU scratch page and sg_copy_to_buffer().
+
 config ZRAM_WRITEBACK
        bool "Write back incompressible or idle page to backing device"
        depends on ZRAM

@@ -34,6 +34,11 @@
 #include <linux/sched.h>
 #include <linux/zsmalloc.h>
 #include <linux/errno.h>
+#ifdef CONFIG_ZRAM_LZ4KDS_ZS_OBJ_API
+#include <linux/scatterlist.h>
+#include <linux/numa.h>
+#include <linux/percpu.h>
+#endif
 
 #include "zram_drv.h"
 #include "lz4kds.h"
@@ -153,6 +158,85 @@ struct lz4kds_workbuf {
 	u8  cand_stream[KDS_MAX_CAND][KDS_PAGE_SIZE];
 };
 
+/*
+ * zsmalloc API 兼容层：
+ *  - 主线 6.6 使用 zs_map_object()/zs_unmap_object() 和 3 参数 zs_malloc()；
+ *  - 回移新版 zsmalloc（如 zsmalloc-6.6.118 补丁）后改为
+ *    zs_obj_read_sg_begin()/zs_obj_read_sg_end()/zs_obj_write()，
+ *    且 zs_malloc() 增加 NUMA 节点参数。
+ * 是否使用新 API 由 CONFIG_ZRAM_LZ4KDS_ZS_OBJ_API 选择。
+ */
+#ifdef CONFIG_ZRAM_LZ4KDS_ZS_OBJ_API
+
+struct kds_zs_scratch {
+	u8 buf[KDS_PAGE_SIZE];
+};
+static DEFINE_PER_CPU(struct kds_zs_scratch, kds_zs_scratch);
+
+static inline unsigned long kds_zs_malloc(struct zs_pool *pool, size_t size,
+					  gfp_t gfp)
+{
+	return zs_malloc(pool, size, gfp, NUMA_NO_NODE);
+}
+
+static inline u8 *kds_zs_map_page(struct zs_pool *pool, unsigned long handle,
+				  size_t len)
+{
+	struct kds_zs_scratch *sc = get_cpu_ptr(&kds_zs_scratch);
+	struct scatterlist sg[2];
+
+	zs_obj_read_sg_begin(pool, handle, sg, len);
+	sg_copy_to_buffer(sg, sg_nents(sg), sc->buf, len);
+	zs_obj_read_sg_end(pool, handle);
+	return sc->buf;
+}
+
+static inline void kds_zs_unmap_page(struct zs_pool *pool,
+				     unsigned long handle)
+{
+	(void)pool;
+	(void)handle;
+	put_cpu_ptr(&kds_zs_scratch);
+}
+
+static inline void kds_zs_write(struct zs_pool *pool, unsigned long handle,
+				const void *src, size_t len)
+{
+	zs_obj_write(pool, handle, (void *)src, len);
+}
+
+#else /* !CONFIG_ZRAM_LZ4KDS_ZS_OBJ_API */
+
+static inline unsigned long kds_zs_malloc(struct zs_pool *pool, size_t size,
+					  gfp_t gfp)
+{
+	return zs_malloc(pool, size, gfp);
+}
+
+static inline u8 *kds_zs_map_page(struct zs_pool *pool, unsigned long handle,
+				  size_t len)
+{
+	(void)len;
+	return zs_map_object(pool, handle, ZS_MM_RO);
+}
+
+static inline void kds_zs_unmap_page(struct zs_pool *pool,
+				     unsigned long handle)
+{
+	zs_unmap_object(pool, handle);
+}
+
+static inline void kds_zs_write(struct zs_pool *pool, unsigned long handle,
+				const void *src, size_t len)
+{
+	void *dst = zs_map_object(pool, handle, ZS_MM_WO);
+
+	memcpy(dst, src, len);
+	zs_unmap_object(pool, handle);
+}
+
+#endif /* CONFIG_ZRAM_LZ4KDS_ZS_OBJ_API */
+
 static struct workqueue_struct *lz4kds_wq;
 static struct kmem_cache *lz4kds_orphan_cache;
 
@@ -244,9 +328,9 @@ static bool kds_copy_handle_locked(struct lz4kds_dev *d, unsigned long handle,
 
 	if (!handle || len == 0 || len > KDS_PAGE_SIZE)
 		return false;
-	src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
+	src = kds_zs_map_page(zram->mem_pool, handle, len);
 	memcpy(dst, src, len);
-	zs_unmap_object(zram->mem_pool, handle);
+	kds_zs_unmap_page(zram->mem_pool, handle);
 	return true;
 }
 
@@ -442,13 +526,13 @@ static u32 kds_lookup_exact_locked(struct lz4kds_dev *d, const u8 *q, u32 qlen,
 		h = zram_kds_get_handle(d->zram, sid);
 		if (!h)
 			continue;
-		src = zs_map_object(d->zram->mem_pool, h, ZS_MM_RO);
+		src = kds_zs_map_page(d->zram->mem_pool, h, qlen);
 		if (memcmp(src, q, qlen) == 0) {
-			zs_unmap_object(d->zram->mem_pool, h);
+			kds_zs_unmap_page(d->zram->mem_pool, h);
 			*out_gen = meta_gen(sm);
 			return sid;
 		}
-		zs_unmap_object(d->zram->mem_pool, h);
+		kds_zs_unmap_page(d->zram->mem_pool, h);
 	}
 	return KDS_NO_SLOT;
 }
@@ -496,10 +580,10 @@ static int kds_collect_sample_locked(struct lz4kds_dev *d,
 			h = zram_kds_get_handle(d->zram, sid);
 			if (!h)
 				continue;
-			src = zs_map_object(d->zram->mem_pool, h, ZS_MM_RO);
+			src = kds_zs_map_page(d->zram->mem_pool, h, clen);
 			if ((side == 0 && memcmp(src, q16, 16) != 0) ||
 			    (side == 1 && memcmp(src + clen - 16, q16, 16) != 0)) {
-				zs_unmap_object(d->zram->mem_pool, h);
+				kds_zs_unmap_page(d->zram->mem_pool, h);
 				continue;
 			}
 			for (k = 0; k < (u32)n; k++) {
@@ -509,11 +593,11 @@ static int kds_collect_sample_locked(struct lz4kds_dev *d,
 				}
 			}
 			if (dup) {
-				zs_unmap_object(d->zram->mem_pool, h);
+				kds_zs_unmap_page(d->zram->mem_pool, h);
 				continue;
 			}
 			memcpy(ws->cand_stream[n], src, clen);
-			zs_unmap_object(d->zram->mem_pool, h);
+			kds_zs_unmap_page(d->zram->mem_pool, h);
 			ws->cand_idx[n] = sid;
 			ws->cand_gen[n] = meta_gen(sm);
 			ws->cand_len[n] = clen;
@@ -568,9 +652,9 @@ static int kds_decode_payload(struct zram *zram, unsigned long handle, u32 len,
 
 	if (!handle)
 		return -EIO;
-	src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
+	src = kds_zs_map_page(zram->mem_pool, handle, len);
 	ret = lz4kds_decode_page(src, len, dst, KDS_PAGE_SIZE);
-	zs_unmap_object(zram->mem_pool, handle);
+	kds_zs_unmap_page(zram->mem_pool, handle);
 	if (ret < 0)
 		return -EIO;
 	return 0;
@@ -629,9 +713,9 @@ int lz4kds_read_page(struct zram *zram, u32 index, unsigned long handle,
 		if (!handle || size < KDS_WIRE_HDR_SIZE + 4 ||
 		    size > KDS_BLOB_MAX)
 			goto bad_header;
-		blob = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
+		blob = kds_zs_map_page(zram->mem_pool, handle, size);
 		memcpy(wire, blob, size);
-		zs_unmap_object(zram->mem_pool, handle);
+		kds_zs_unmap_page(zram->mem_pool, handle);
 
 		if (lz4kds_wire_parse(wire, size, &h))
 			goto bad_header;
@@ -641,12 +725,12 @@ int lz4kds_read_page(struct zram *zram, u32 index, unsigned long handle,
 			goto bad_header;
 
 		/* 子引用保证参考句柄在解锁后仍然有效（源覆写只会转为孤儿） */
-		ref = zs_map_object(zram->mem_pool, sh, ZS_MM_RO);
+		ref = kds_zs_map_page(zram->mem_pool, sh, slen);
 		ret = lz4kds_decode_delta_to_page(ref, (int)slen,
 						  wire + KDS_WIRE_HDR_SIZE,
 						  (int)h.delta_len, dst,
 						  KDS_PAGE_SIZE, &tl);
-		zs_unmap_object(zram->mem_pool, sh);
+		kds_zs_unmap_page(zram->mem_pool, sh);
 		if (ret < 0 || tl != (int)h.target_stream_len)
 			goto bad_header;
 		return 0;
@@ -804,19 +888,16 @@ static void kds_commit_alias(struct lz4kds_dev *d, u32 tidx, u32 tgen,
 	unsigned long h, oldh;
 	u32 tlen;
 	u8 dummy = 0;
-	void *p;
 	bool ok = false;
 
 	if (sid == tidx)
 		return;
 
 	/* 占位载荷：zsmalloc 最小档，持有一份句柄以维持 zram 表不变量 */
-	h = zs_malloc(zram->mem_pool, 1, GFP_NOIO);
+	h = kds_zs_malloc(zram->mem_pool, 1, GFP_NOIO);
 	if (IS_ERR_VALUE(h))
 		return;
-	p = zs_map_object(zram->mem_pool, h, ZS_MM_WO);
-	memcpy(p, &dummy, 1);
-	zs_unmap_object(zram->mem_pool, h);
+	kds_zs_write(zram->mem_pool, h, &dummy, 1);
 
 	zram_kds_slot_lock(zram, tidx);
 	spin_lock(&d->lock);
@@ -855,7 +936,6 @@ static void kds_commit_delta(struct lz4kds_dev *d, struct lz4kds_workbuf *ws,
 	struct zram *zram = d->zram;
 	struct lz4kds_meta *tm;
 	unsigned long h, oldh;
-	void *p;
 	bool ok = false;
 	int fail_mem = 0;
 
@@ -864,12 +944,10 @@ static void kds_commit_delta(struct lz4kds_dev *d, struct lz4kds_workbuf *ws,
 
 	lz4kds_wire_fill(ws->wire, sid, sgen, ref_len, tlen, (u32)dl);
 
-	h = zs_malloc(zram->mem_pool, wire_len, GFP_NOIO);
+	h = kds_zs_malloc(zram->mem_pool, wire_len, GFP_NOIO);
 	if (IS_ERR_VALUE(h))
 		return;
-	p = zs_map_object(zram->mem_pool, h, ZS_MM_WO);
-	memcpy(p, ws->wire, wire_len);
-	zs_unmap_object(zram->mem_pool, h);
+	kds_zs_write(zram->mem_pool, h, ws->wire, wire_len);
 
 	zram_kds_slot_lock(zram, tidx);
 	spin_lock(&d->lock);
