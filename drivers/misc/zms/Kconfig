@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZMS: Zephyr Memory Storage port
+
+menuconfig ZMS
+	tristate "Zephyr Memory Storage (ZMS) key-value storage"
+	select CRC32
+	help
+	  ZMS is a key-value storage system for raw non-volatile memory,
+	  supporting both classic NOR flash with explicit erase and
+	  directly-overwritable memories such as RRAM/MRAM.
+
+	  ZMS divides the partition into sectors, stores small values
+	  inside 16-byte allocation table entries (ATEs), stores larger
+	  values at the top of each sector, and uses garbage collection
+	  with a per-sector cycle counter for wear levelling and power-loss
+	  recovery.
+
+	  The core is a library exported to kernel drivers and exposes
+	  the traditional ZMS API (mount/read/write/delete/history
+	  reads, iterators, free-space queries and cycle counters).
+	  Use the MTD backend on top of an MTD partition, or the RAM
+	  backend for testing.
+
+	  If unsure, say N.
+
+if ZMS
+
+config ZMS_ID_64BIT
+	bool "Use 64-bit ZMS IDs"
+	help
+	  Use 64-bit IDs instead of 32-bit.  This also changes the ATE
+	  layout (ZMS_DATA_IN_ATE_SIZE becomes 4), so filesystems written
+	  with one format cannot be mounted with the other.
+
+config ZMS_LOOKUP_CACHE
+	bool "ZMS lookup cache"
+	default y
+	help
+	  Keep a per-instance cache of the most recent ATE address for each
+	  ID hash bucket.  Entries cost 8 bytes each.  Disable to save RAM.
+
+config ZMS_LOOKUP_CACHE_SIZE
+	int "ZMS lookup cache entries"
+	depends on ZMS_LOOKUP_CACHE && !ZMS_LOOKUP_CACHE_MANUAL
+	default 128
+	range 1 65536
+	help
+	  Number of entries in each ZMS lookup cache.
+
+config ZMS_LOOKUP_CACHE_MANUAL
+	bool "Manual per-instance ZMS lookup cache"
+	depends on ZMS_LOOKUP_CACHE
+	help
+	  When enabled, a ZMS instance only uses a lookup cache if the
+	  caller supplies a buffer with zms_set_lookup_cache() before
+	  mounting.  Without a buffer the cache is disabled for that
+	  instance.
+
+config ZMS_DATA_CRC
+	bool "ZMS data CRC32"
+	depends on !ZMS_ID_64BIT
+	help
+	  Store a CRC-32 of out-of-ATE data in the ATE and verify it on
+	  full reads.  Enabling this on existing ZMS contents invalidates
+	  the data CRC checks of entries written without it.
+
+config ZMS_CUSTOMIZE_BLOCK_SIZE
+	bool "Customize ZMS internal I/O buffer size"
+	help
+	  ZMS uses a small stack buffer (32 bytes by default) for read,
+	  write and compare operations.  Increase it if the backing
+	  device has a write block size larger than 32 bytes.
+
+config ZMS_CUSTOM_BLOCK_SIZE
+	int "ZMS internal I/O buffer size"
+	depends on ZMS_CUSTOMIZE_BLOCK_SIZE
+	default 32
+	range 32 4096
+	help
+	  Size in bytes of the internal buffer used by ZMS for aligned
+	  reads and writes.
+
+config ZMS_NO_DOUBLE_WRITE
+	bool "Avoid rewriting identical ZMS data"
+	help
+	  Search the filesystem before writing and skip the write when the
+	  latest value for the ID already has the same length and content.
+	  This saves write cycles on NVM at the cost of extra reads.
+
+config ZMS_RAM
+	tristate "ZMS RAM-backed test device"
+	depends on ZMS
+	help
+	  Provide a RAM-backed zms_flash_dev for tests and demonstrations.
+	  Supports both explicit-erase (NOR-like, bit-clearing writes) and
+	  no-erase (RRAM-like, direct overwrite) modes.
+
+config ZMS_MTD
+	tristate "ZMS MTD backend"
+	depends on ZMS && MTD
+	help
+	  Provide a zms_flash_dev on top of an MTD partition.  The caller
+	  supplies the MTD device, offset and length; the adapter takes a
+	  reference on the MTD device until zms_mtd_destroy().
+
+config ZMS_SELFTEST
+	bool "ZMS boot-time selftest"
+	depends on ZMS && ZMS_RAM
+	help
+	  Build a boot-time selftest that exercises the ZMS core and the
+	  RAM backend in both explicit-erase and no-erase modes.  Only for
+	  test kernels.
+
+endif # ZMS
