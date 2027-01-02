@@ -129,6 +129,38 @@ int chs_param_store(struct device *dev, enum chs_param_id id,
 			return ret;
 		return crystal_hybridswap_set_wb_cold_age_sec(sec);
 	}
+	case CHS_PARAM_WB_IDLE_ENABLE: {
+		bool val;
+
+		ret = kstrtobool(buf, &val);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_idle_enable(val);
+	}
+	case CHS_PARAM_WB_IDLE_INTERVAL: {
+		unsigned long sec;
+
+		ret = kstrtoul(buf, 0, &sec);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_idle_interval_sec(sec);
+	}
+	case CHS_PARAM_WB_IDLE_MAX_MB: {
+		unsigned long mb;
+
+		ret = kstrtoul(buf, 0, &mb);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_idle_max_mb(mb);
+	}
+	case CHS_PARAM_WB_IDLE_MIN_ZRAM_MB: {
+		unsigned long mb;
+
+		ret = kstrtoul(buf, 0, &mb);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_idle_min_zram_mb(mb);
+	}
 	case CHS_PARAM_ZRAM_INCREASE: {
 		struct crystal_hybridswap_zram *entry;
 		unsigned long val;

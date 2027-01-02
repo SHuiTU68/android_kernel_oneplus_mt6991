@@ -1477,6 +1477,72 @@ static bool crystal_hybridswap_window_throttled(unsigned long now,
 	return throttled;
 }
 
+/*
+ * Opportunistic low-pressure cold-page writeback.
+ *
+ * The classic auto policy only runs when avail_buffers watermarks are hit
+ * AND the zram gate (resident_ratio >= zram_wm_ratio) is satisfied.  On a
+ * phone with plenty of free RAM and a large zram device (e.g. 12 GiB with
+ * only ~12% used) neither condition is ever true, so ZMS never receives a
+ * single block and the loop backing stays unused.  This helper lets the
+ * policy worker migrate cold pages on a slow, budgeted schedule even
+ * without memory pressure.  Writes stay bounded by wb_cold_age_sec,
+ * dev_life, the daily quota and the per-window throttle.
+ */
+static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
+		const struct crystal_hybridswap_zram_pressure *pressure,
+		u64 *pages_to_write)
+{
+	unsigned int min_zram_mb;
+	unsigned int max_mb;
+	u64 min_pages;
+	bool due;
+
+	if (!crystal_hybridswap_wb_idle_enabled())
+		return false;
+	if (!pressure || !pressure->valid)
+		return false;
+
+	min_zram_mb = crystal_hybridswap_wb_idle_min_zram_mb();
+	max_mb = crystal_hybridswap_wb_idle_max_mb();
+	if (!max_mb)
+		return false;
+	min_pages = (u64)min_zram_mb * CHS_PAGES_PER_MB;
+	if (pressure->resident_pages < min_pages)
+		return false;
+
+	mutex_lock(&chs.state_lock);
+	due = !chs.auto_idle_next_jiffies ||
+	      time_after_eq(now, chs.auto_idle_next_jiffies);
+	if (due)
+		chs.auto_idle_next_jiffies = now +
+			msecs_to_jiffies(CHS_WB_IDLE_RETRY_MS);
+	mutex_unlock(&chs.state_lock);
+
+	if (!due)
+		return false;
+
+	if (pages_to_write)
+		*pages_to_write = (u64)max_mb * CHS_PAGES_PER_MB;
+	return true;
+}
+
+static void crystal_hybridswap_idle_writeback_schedule(unsigned long now,
+		bool queued)
+{
+	unsigned long delay;
+
+	if (queued)
+		delay = msecs_to_jiffies(
+			crystal_hybridswap_wb_idle_interval_sec() * 1000UL);
+	else
+		delay = msecs_to_jiffies(CHS_WB_IDLE_RETRY_MS);
+
+	mutex_lock(&chs.state_lock);
+	chs.auto_idle_next_jiffies = now + max_t(unsigned long, 1, delay);
+	mutex_unlock(&chs.state_lock);
+}
+
 static noinline_for_stack int
 crystal_hybridswap_queue_auto_memcg_writeback(u64 pages_to_write)
 {
@@ -1683,6 +1749,7 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 	bool below_high;
 	bool free_swap_low;
 	bool zram_gate;
+	bool idle_mode = false;
 	bool erm_override;
 	const char *reason = "avail_buffers_ok";
 	int ret;
@@ -1782,25 +1849,60 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 		zram_pressure->increase_pages, zram_gate);
 
 	if (!low_buffer && !below_high && !free_swap_low) {
-		atomic64_inc(&chs.stats.policy_writeback_skipped);
-		atomic64_inc(&chs.stats.auto_writeback_skipped);
-		crystal_hybridswap_report_pressure(CHS_PRESSURE_LOW, reason);
-		next_delay = crystal_hybridswap_auto_policy_delay(false);
-		goto out_reschedule;
+		u64 idle_pages = 0;
+
+		if (crystal_hybridswap_idle_writeback_due(now, zram_pressure,
+							  &idle_pages)) {
+			idle_mode = true;
+			pages_to_write = idle_pages;
+			reason = "idle_cold";
+		} else {
+			atomic64_inc(&chs.stats.policy_writeback_skipped);
+			atomic64_inc(&chs.stats.auto_writeback_skipped);
+			if (crystal_hybridswap_wb_idle_enabled() &&
+			    zram_pressure->valid &&
+			    zram_pressure->resident_pages >=
+			    (u64)crystal_hybridswap_wb_idle_min_zram_mb() *
+			    CHS_PAGES_PER_MB)
+				reason = "idle_wait";
+			crystal_hybridswap_report_pressure(CHS_PRESSURE_LOW,
+							   reason);
+			next_delay =
+				crystal_hybridswap_auto_policy_delay(false);
+			goto out_reschedule;
+		}
 	}
 
-	if (!zram_gate) {
-		atomic64_inc(&chs.stats.policy_writeback_skipped);
-		atomic64_inc(&chs.stats.auto_writeback_skipped);
-		reason = "zram_pressure_low";
-		crystal_hybridswap_report_pressure(CHS_PRESSURE_LOW, reason);
-		next_delay = crystal_hybridswap_auto_policy_delay(false);
-		chs_log_ratelimited(CHS_LOG_INFO,
-			"auto_policy skip reason=%s current_mb=%u low=%d below_high=%d free_swap_low=%d free_swap_pages=%llu free_swap_mb=%llu zram_ratio=%u resident=%llu total=%llu\n",
-			reason, cur_avail, low_buffer, below_high, free_swap_low,
-			free_swap_pages, free_swap_mb, zram_pressure->resident_ratio,
-			zram_pressure->resident_pages, zram_pressure->total_pages);
-		goto out_reschedule;
+	if (!idle_mode && !zram_gate) {
+		u64 idle_pages = 0;
+
+		if (crystal_hybridswap_idle_writeback_due(now, zram_pressure,
+							  &idle_pages)) {
+			idle_mode = true;
+			pages_to_write = idle_pages;
+			reason = "idle_cold";
+			chs_log_ratelimited(CHS_LOG_INFO,
+				"auto_policy idle writeback pages=%llu zram_ratio=%u resident=%llu total=%llu\n",
+				pages_to_write, zram_pressure->resident_ratio,
+				zram_pressure->resident_pages,
+				zram_pressure->total_pages);
+		} else {
+			atomic64_inc(&chs.stats.policy_writeback_skipped);
+			atomic64_inc(&chs.stats.auto_writeback_skipped);
+			reason = "zram_pressure_low";
+			crystal_hybridswap_report_pressure(CHS_PRESSURE_LOW,
+							   reason);
+			next_delay =
+				crystal_hybridswap_auto_policy_delay(false);
+			chs_log_ratelimited(CHS_LOG_INFO,
+				"auto_policy skip reason=%s current_mb=%u low=%d below_high=%d free_swap_low=%d free_swap_pages=%llu free_swap_mb=%llu zram_ratio=%u resident=%llu total=%llu\n",
+				reason, cur_avail, low_buffer, below_high,
+				free_swap_low, free_swap_pages, free_swap_mb,
+				zram_pressure->resident_ratio,
+				zram_pressure->resident_pages,
+				zram_pressure->total_pages);
+			goto out_reschedule;
+		}
 	}
 
 	backoff_left = crystal_hybridswap_empty_backoff_left(now);
@@ -1837,8 +1939,10 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 		goto out_reschedule;
 	}
 
-	pages_to_write = crystal_hybridswap_auto_target_pages(avail,
-		min_avail, high_avail, cur_avail, free_swap_low, zram_pressure);
+	if (!idle_mode)
+		pages_to_write = crystal_hybridswap_auto_target_pages(avail,
+			min_avail, high_avail, cur_avail, free_swap_low,
+			zram_pressure);
 	pages_to_write = crystal_hybridswap_apply_dev_life_auto_budget(
 		pages_to_write);
 	pages_to_write = min_t(u64, pages_to_write,
@@ -1875,7 +1979,10 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 		goto out_reschedule;
 	}
 
-	ret = crystal_hybridswap_queue_auto_memcg_writeback(pages_to_write);
+	ret = 0;
+	if (!idle_mode)
+		ret = crystal_hybridswap_queue_auto_memcg_writeback(
+			pages_to_write);
 	if (ret > 0) {
 		atomic64_add(ret, &chs.stats.policy_writeback_queued);
 		atomic64_add(ret, &chs.stats.auto_writeback_queued);
@@ -1916,6 +2023,9 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 			reason);
 		backoff_left = crystal_hybridswap_auto_result_needs_backoff(ret, 0) ?
 			crystal_hybridswap_empty_backoff_left(jiffies) : 0;
+		if (idle_mode)
+			crystal_hybridswap_idle_writeback_schedule(jiffies,
+								   false);
 		next_delay = backoff_left ? backoff_left :
 			crystal_hybridswap_auto_policy_delay(true);
 		goto out_reschedule;
@@ -1924,7 +2034,11 @@ static void crystal_hybridswap_policy_workfn(struct work_struct *work)
 	atomic64_inc(&chs.stats.policy_writeback_queued);
 	atomic64_inc(&chs.stats.auto_writeback_queued);
 	atomic64_set(&chs.stats.last_auto_writeback_jiffies, now);
-	if (free_swap_low) {
+	if (idle_mode) {
+		reason = "idle_cold";
+		crystal_hybridswap_idle_writeback_schedule(now, true);
+		crystal_hybridswap_report_pressure(CHS_PRESSURE_LOW, reason);
+	} else if (free_swap_low) {
 		reason = "global_fallback_swap_low";
 		crystal_hybridswap_report_pressure(CHS_PRESSURE_CRITICAL,
 						   reason);
@@ -2866,6 +2980,68 @@ unsigned long crystal_hybridswap_wb_cold_age_ms(void)
 	return (unsigned long)atomic_read(&chs.wb_cold_age_sec) * 1000UL;
 }
 
+int crystal_hybridswap_set_wb_idle_enable(bool enable)
+{
+	atomic_set(&chs.wb_idle_enable, enable ? 1 : 0);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_idle_enable set to %d\n",
+		enable ? 1 : 0);
+	crystal_hybridswap_update_auto_policy();
+	return 0;
+}
+
+bool crystal_hybridswap_wb_idle_enabled(void)
+{
+	return atomic_read(&chs.wb_idle_enable) != 0;
+}
+
+int crystal_hybridswap_set_wb_idle_interval_sec(unsigned long sec)
+{
+	if (sec < CHS_MIN_WB_IDLE_INTERVAL_SEC ||
+	    sec > CHS_MAX_WB_IDLE_INTERVAL_SEC)
+		return -EINVAL;
+
+	atomic_set(&chs.wb_idle_interval_sec, (int)sec);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_idle_interval_sec set to %lu\n",
+		sec);
+	return 0;
+}
+
+unsigned int crystal_hybridswap_wb_idle_interval_sec(void)
+{
+	return (unsigned int)atomic_read(&chs.wb_idle_interval_sec);
+}
+
+int crystal_hybridswap_set_wb_idle_max_mb(unsigned long mb)
+{
+	if (mb < CHS_MIN_WB_IDLE_MAX_MB || mb > CHS_MAX_WB_IDLE_MAX_MB)
+		return -EINVAL;
+
+	atomic_set(&chs.wb_idle_max_mb, (int)mb);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_idle_max_mb set to %lu\n", mb);
+	return 0;
+}
+
+unsigned int crystal_hybridswap_wb_idle_max_mb(void)
+{
+	return (unsigned int)atomic_read(&chs.wb_idle_max_mb);
+}
+
+int crystal_hybridswap_set_wb_idle_min_zram_mb(unsigned long mb)
+{
+	if (mb > CHS_MAX_WB_IDLE_MIN_ZRAM_MB)
+		return -EINVAL;
+
+	atomic_set(&chs.wb_idle_min_zram_mb, (int)mb);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_idle_min_zram_mb set to %lu\n",
+		mb);
+	return 0;
+}
+
+unsigned int crystal_hybridswap_wb_idle_min_zram_mb(void)
+{
+	return (unsigned int)atomic_read(&chs.wb_idle_min_zram_mb);
+}
+
 bool crystal_hybridswap_dev_life(void)
 {
 	return atomic_read(&chs.dev_life) != 0;
@@ -3359,6 +3535,12 @@ static int __init crystal_hybridswap_init(void)
 	atomic_set(&chs.dev_life, 1);
 	atomic_set(&chs.loglevel, CHS_LOG_MAX);
 	atomic_set(&chs.wb_cold_age_sec, CHS_DEFAULT_WB_COLD_AGE_SEC);
+	atomic_set(&chs.wb_idle_enable, CHS_DEFAULT_WB_IDLE_ENABLE);
+	atomic_set(&chs.wb_idle_interval_sec,
+		   CHS_DEFAULT_WB_IDLE_INTERVAL_SEC);
+	atomic_set(&chs.wb_idle_max_mb, CHS_DEFAULT_WB_IDLE_MAX_MB);
+	atomic_set(&chs.wb_idle_min_zram_mb,
+		   CHS_DEFAULT_WB_IDLE_MIN_ZRAM_MB);
 	atomic_set(&chs.erm_avail_buffer_enable,
 		   CHS_ERM_AVAIL_BUFFER_DEFAULT_ENABLE);
 	atomic64_set(&chs.quota_day, CHS_DEFAULT_QUOTA_DAY);
@@ -3390,6 +3572,7 @@ static int __init crystal_hybridswap_init(void)
 	chs.auto_last_empty_jiffies = 0;
 	chs.auto_empty_skip_jiffies = 0;
 	chs.auto_policy_window_start = 0;
+	chs.auto_idle_next_jiffies = 0;
 	chs.auto_last_failure_log_jiffies = 0;
 	chs.auto_policy_window_written_pages = 0;
 	chs.quota_window_start = jiffies;

@@ -892,8 +892,87 @@ static ssize_t hybridswap_wb_cold_age_sec_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(hybridswap_wb_cold_age_sec);
 
+static ssize_t hybridswap_wb_idle_enable_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 crystal_hybridswap_wb_idle_enabled() ? 1 : 0);
+}
+
+static ssize_t hybridswap_wb_idle_enable_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_IDLE_ENABLE, buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_idle_enable);
+
+static ssize_t hybridswap_wb_idle_interval_sec_show(struct device *dev,
+						    struct device_attribute *attr,
+						    char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 crystal_hybridswap_wb_idle_interval_sec());
+}
+
+static ssize_t hybridswap_wb_idle_interval_sec_store(struct device *dev,
+						     struct device_attribute *attr,
+						     const char *buf,
+						     size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_IDLE_INTERVAL, buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_idle_interval_sec);
+
+static ssize_t hybridswap_wb_idle_max_mb_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 crystal_hybridswap_wb_idle_max_mb());
+}
+
+static ssize_t hybridswap_wb_idle_max_mb_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_IDLE_MAX_MB, buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_idle_max_mb);
+
+static ssize_t hybridswap_wb_idle_min_zram_mb_show(struct device *dev,
+						   struct device_attribute *attr,
+						   char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 crystal_hybridswap_wb_idle_min_zram_mb());
+}
+
+static ssize_t hybridswap_wb_idle_min_zram_mb_store(struct device *dev,
+						    struct device_attribute *attr,
+						    const char *buf,
+						    size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_IDLE_MIN_ZRAM_MB,
+				  buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_idle_min_zram_mb);
+
 static struct attribute *crystal_hybridswap_zram_attrs[] = {
 	&dev_attr_hybridswap_wb_cold_age_sec.attr,
+	&dev_attr_hybridswap_wb_idle_enable.attr,
+	&dev_attr_hybridswap_wb_idle_interval_sec.attr,
+	&dev_attr_hybridswap_wb_idle_max_mb.attr,
+	&dev_attr_hybridswap_wb_idle_min_zram_mb.attr,
 	&dev_attr_hybridswap_enable.attr,
 	&dev_attr_hybridswap_core_enable.attr,
 	&dev_attr_hybridswap_swapd_pause.attr,

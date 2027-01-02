@@ -38,6 +38,17 @@
 #define CHS_DEFAULT_WB_COLD_AGE_SEC	180
 #define CHS_MIN_WB_COLD_AGE_SEC		10
 #define CHS_MAX_WB_COLD_AGE_SEC		86400
+/* Opportunistic low-pressure cold-page writeback ("idle" writeback). */
+#define CHS_DEFAULT_WB_IDLE_ENABLE		1
+#define CHS_DEFAULT_WB_IDLE_INTERVAL_SEC	300
+#define CHS_MIN_WB_IDLE_INTERVAL_SEC		10
+#define CHS_MAX_WB_IDLE_INTERVAL_SEC		86400
+#define CHS_DEFAULT_WB_IDLE_MAX_MB		32
+#define CHS_MIN_WB_IDLE_MAX_MB			4
+#define CHS_MAX_WB_IDLE_MAX_MB			256
+#define CHS_DEFAULT_WB_IDLE_MIN_ZRAM_MB	256
+#define CHS_MAX_WB_IDLE_MIN_ZRAM_MB		16384
+#define CHS_WB_IDLE_RETRY_MS			30000
 #define CHS_SWAPD_MAX_LEVEL_NUM		10
 #define CHS_POLICY_RAW_MAX		256
 #define CHS_PRESSURE_REASON_MAX		32
@@ -651,6 +662,10 @@ struct crystal_hybridswap_state {
 	atomic_t dev_life;
 	atomic_t loglevel;
 	atomic_t wb_cold_age_sec;
+	atomic_t wb_idle_enable;
+	atomic_t wb_idle_interval_sec;
+	atomic_t wb_idle_max_mb;
+	atomic_t wb_idle_min_zram_mb;
 	atomic_t erm_avail_buffer_enable;
 	atomic64_t quota_day;
 	atomic64_t stored_wm_ratio;
@@ -704,6 +719,7 @@ struct crystal_hybridswap_state {
 	unsigned long auto_last_empty_jiffies;
 	unsigned long auto_empty_skip_jiffies;
 	unsigned long auto_policy_window_start;
+	unsigned long auto_idle_next_jiffies;
 	unsigned long auto_last_failure_log_jiffies;
 	u64 auto_policy_window_written_pages;
 	unsigned long quota_window_start;
@@ -742,6 +758,14 @@ u64 crystal_hybridswap_quota_day(void);
 int crystal_hybridswap_set_loop_device(const char *buf, size_t len);
 int crystal_hybridswap_set_wb_cold_age_sec(unsigned long sec);
 unsigned long crystal_hybridswap_wb_cold_age_ms(void);
+int crystal_hybridswap_set_wb_idle_enable(bool enable);
+bool crystal_hybridswap_wb_idle_enabled(void);
+int crystal_hybridswap_set_wb_idle_interval_sec(unsigned long sec);
+unsigned int crystal_hybridswap_wb_idle_interval_sec(void);
+int crystal_hybridswap_set_wb_idle_max_mb(unsigned long mb);
+unsigned int crystal_hybridswap_wb_idle_max_mb(void);
+int crystal_hybridswap_set_wb_idle_min_zram_mb(unsigned long mb);
+unsigned int crystal_hybridswap_wb_idle_min_zram_mb(void);
 void crystal_hybridswap_memcg_set_default_avail_buffers(unsigned int min_mb,
 		unsigned int high_mb);
 bool zram_backing_dev_bound(struct zram *zram);
@@ -759,6 +783,10 @@ enum chs_param_id {
 	CHS_PARAM_QUOTA_DAY,
 	CHS_PARAM_ZRAM_INCREASE,
 	CHS_PARAM_WB_COLD_AGE,
+	CHS_PARAM_WB_IDLE_ENABLE,
+	CHS_PARAM_WB_IDLE_INTERVAL,
+	CHS_PARAM_WB_IDLE_MAX_MB,
+	CHS_PARAM_WB_IDLE_MIN_ZRAM_MB,
 };
 int chs_param_store(struct device *dev, enum chs_param_id id,
 		    const char *buf, size_t len);
