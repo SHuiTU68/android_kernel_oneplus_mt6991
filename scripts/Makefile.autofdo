@@ -2,6 +2,12 @@
 
 # Enable available and selected Clang AutoFDO features.
 
+# Default to the in-tree Google GKI AutoFDO profile (collected on 6.6.144),
+# so CONFIG_AUTOFDO_CLANG=y needs no extra variables. Override with
+# CLANG_AUTOFDO_PROFILE=<path> on the make command line, or set it empty to
+# build with AutoFDO instrumentation but without a profile.
+CLANG_AUTOFDO_PROFILE ?= $(abspath $(srctree)/android/gki/aarch64/afdo/kernel.afdo)
+
 CFLAGS_AUTOFDO_CLANG := -fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true -mllvm -improved-fs-discriminator=true
 
 ifndef CONFIG_DEBUG_INFO
