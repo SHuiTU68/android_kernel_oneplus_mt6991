@@ -29,7 +29,8 @@
 
 static DEFINE_MUTEX(memcg_lock);
 static LIST_HEAD(memcg_list);
-static bool memcg_cftypes_registered;
+static bool memcg_legacy_cftypes_registered;
+static bool memcg_dfl_cftypes_registered;
 static bool memcg_cgroup_attach_hook_registered;
 static bool memcg_css_offline_hook_registered;
 
@@ -2462,7 +2463,122 @@ void crystal_hybridswap_memcg_stats_show(struct seq_file *m)
 	kfree(snapshots);
 }
 
-static struct cftype crystal_hybridswap_memcg_files[] = {
+/*
+ * cgroup_add_legacy_cftypes() and cgroup_add_dfl_cftypes() both mutate
+ * cftype->flags (__CFTYPE_NOT_ON_DFL / __CFTYPE_ONLY_ON_DFL) and link
+ * cfts->node, so v1 (legacy) and v2 (default hierarchy) need separate
+ * copies of the table. Android 15 devices mount cgroup v2 only, which is
+ * where the WebUI / chswapctl looks for memory.zram_wm_ratio etc.
+ */
+static struct cftype crystal_hybridswap_memcg_legacy_files[] = {
+	{
+		.name = "force_shrink_anon_percent",
+		.write = memcg_force_shrink_anon_percent,
+	},
+	{ .name = "force_shrink_anon", .write = memcg_force_shrink_anon },
+	{ .name = "force_shrink_file", .write = memcg_force_shrink_file },
+	{
+		.name = "total_info_per_app",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.seq_start = memcg_total_info_per_app_start,
+		.seq_next = memcg_total_info_per_app_next,
+		.seq_stop = memcg_total_info_per_app_stop,
+		.seq_show = memcg_total_info_per_app_show,
+	},
+#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_EMPTY_APIS
+	{ .name = "aging_anon", .write = memcg_aging_anon },
+#endif
+	{ .name = "swap_stat", .seq_show = memcg_swap_stat_show },
+	{
+		.name = "name",
+		.write = memcg_name_write,
+		.seq_show = memcg_name_show,
+	},
+	{
+		.name = "app_score",
+		.write_s64 = memcg_app_score_write,
+		.read_s64 = memcg_app_score_read,
+	},
+	{
+		.name = "app_uid",
+		.write_s64 = memcg_app_uid_write,
+		.read_s64 = memcg_app_uid_read,
+	},
+#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_EMPTY_APIS
+	{
+		.name = "ub_ufs2zram_ratio",
+		.write_s64 = memcg_ub_ufs2zram_ratio_write,
+		.read_s64 = memcg_ub_ufs2zram_ratio_read,
+	},
+#endif
+	{ .name = "force_swapin", .write_s64 = memcg_force_swapin_write },
+	{ .name = "force_swapout", .write_s64 = memcg_force_swapout_write },
+	{ .name = "force_writeback", .write_s64 = memcg_force_swapout_write },
+#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_EMPTY_APIS
+	{
+		.name = "psi",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.seq_show = memcg_psi_show,
+	},
+#endif
+	{
+		.name = "zram_wm_ratio",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write_s64 = memcg_zram_wm_ratio_write,
+		.read_s64 = memcg_zram_wm_ratio_read,
+	},
+	{
+		.name = "swapd_pressure",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write = crystal_hybridswap_swapd_pressure_write,
+	},
+#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_EMPTY_APIS
+	{
+		.name = "swapd_pid",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.read_s64 = swapd_pid_read,
+	},
+#endif
+	{
+		.name = "avail_buffers",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write = avail_buffers_write,
+		.seq_show = avail_buffers_show,
+	},
+	{
+		.name = "erm_avail_buffer_enable",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write_s64 = erm_avail_buffer_enable_write,
+		.read_s64 = erm_avail_buffer_enable_read,
+	},
+	{
+		.name = "erm_avail_buffer",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write = erm_avail_buffer_write,
+		.seq_show = erm_avail_buffer_show,
+	},
+	{
+		.name = "swapd_policy_stat",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.seq_show = swapd_policy_stat_show,
+	},
+#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_SWAPD_MEMCGS_PARAM
+	{
+		.name = "swapd_memcgs_param",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.write = swapd_memcgs_param_write,
+		.seq_show = swapd_memcgs_param_show,
+	},
+	{
+		.name = "swapd_single_memcg_param",
+		.write = swapd_single_memcg_param_write,
+		.seq_show = swapd_single_memcg_param_show,
+	},
+#endif
+	{ }
+};
+
+static struct cftype crystal_hybridswap_memcg_dfl_files[] = {
 	{
 		.name = "force_shrink_anon_percent",
 		.write = memcg_force_shrink_anon_percent,
@@ -2636,28 +2752,38 @@ int crystal_hybridswap_memcg_init(void)
 	}
 
 	ret = cgroup_add_legacy_cftypes(&memory_cgrp_subsys,
-					crystal_hybridswap_memcg_files);
+					crystal_hybridswap_memcg_legacy_files);
+	if (ret)
+		goto err_hooks;
+
+	ret = cgroup_add_dfl_cftypes(&memory_cgrp_subsys,
+				     crystal_hybridswap_memcg_dfl_files);
 	if (ret) {
-		if (READ_ONCE(force_shrink_anon_hook_registered)) {
-			unregister_trace_android_vh_tune_scan_type(
-					memcg_force_shrink_tune_scan_type, NULL);
-			WRITE_ONCE(force_shrink_anon_hook_registered, false);
-		}
-		if (memcg_cgroup_attach_hook_registered) {
-			unregister_trace_android_vh_cgroup_attach(memcg_cgroup_attach,
-								  NULL);
-			memcg_cgroup_attach_hook_registered = false;
-		}
-		if (memcg_css_offline_hook_registered) {
-			unregister_trace_android_vh_mem_cgroup_css_offline(
-					memcg_css_offline, NULL);
-			memcg_css_offline_hook_registered = false;
-		}
-		return ret;
+		cgroup_rm_cftypes(crystal_hybridswap_memcg_legacy_files);
+		goto err_hooks;
 	}
 
-	memcg_cftypes_registered = true;
+	memcg_legacy_cftypes_registered = true;
+	memcg_dfl_cftypes_registered = true;
 	return 0;
+
+err_hooks:
+	if (READ_ONCE(force_shrink_anon_hook_registered)) {
+		unregister_trace_android_vh_tune_scan_type(
+				memcg_force_shrink_tune_scan_type, NULL);
+		WRITE_ONCE(force_shrink_anon_hook_registered, false);
+	}
+	if (memcg_cgroup_attach_hook_registered) {
+		unregister_trace_android_vh_cgroup_attach(memcg_cgroup_attach,
+							  NULL);
+		memcg_cgroup_attach_hook_registered = false;
+	}
+	if (memcg_css_offline_hook_registered) {
+		unregister_trace_android_vh_mem_cgroup_css_offline(
+				memcg_css_offline, NULL);
+		memcg_css_offline_hook_registered = false;
+	}
+	return ret;
 }
 
 void crystal_hybridswap_memcg_exit(void)
@@ -2665,9 +2791,13 @@ void crystal_hybridswap_memcg_exit(void)
 	struct crystal_hybridswap_memcg *entry;
 	struct crystal_hybridswap_memcg *tmp;
 
-	if (memcg_cftypes_registered) {
-		cgroup_rm_cftypes(crystal_hybridswap_memcg_files);
-		memcg_cftypes_registered = false;
+	if (memcg_dfl_cftypes_registered) {
+		cgroup_rm_cftypes(crystal_hybridswap_memcg_dfl_files);
+		memcg_dfl_cftypes_registered = false;
+	}
+	if (memcg_legacy_cftypes_registered) {
+		cgroup_rm_cftypes(crystal_hybridswap_memcg_legacy_files);
+		memcg_legacy_cftypes_registered = false;
 	}
 
 	if (READ_ONCE(force_shrink_anon_hook_registered)) {
