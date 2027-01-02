@@ -29,11 +29,13 @@ crystal_hybridswap_find_zram_locked(struct device *dev)
 static ssize_t hybridswap_enable_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE,
-			 "hybridswap %s reclaim_in %s swapd %s\n",
-			 crystal_hybridswap_enabled() ? "enable" : "disable",
-			 crystal_hybridswap_core_enabled() ? "enable" : "disable",
-			 crystal_hybridswap_swapd_paused() ? "pause" : "enable");
+	/* 0013: print plain integers. chswapctl / WebUI parse these nodes by
+	 * scanning for a number; the historic composite text
+	 * ("hybridswap enable reclaim_in enable swapd enable") contains no
+	 * digits and was misread as 0, making the manager show Crystal as
+	 * off (and mis-trigger drift rebuilds) while it was actually on. */
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 crystal_hybridswap_enabled() ? 1 : 0);
 }
 
 static ssize_t hybridswap_enable_store(struct device *dev,
@@ -50,9 +52,9 @@ static ssize_t hybridswap_core_enable_show(struct device *dev,
 					   struct device_attribute *attr,
 					   char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "hybridswap %s reclaim_in %s\n",
-			 crystal_hybridswap_core_enabled() ? "enable" : "disable",
-			 crystal_hybridswap_core_enabled() ? "enable" : "disable");
+	/* 0013: plain integer, see hybridswap_enable_show. */
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 crystal_hybridswap_core_enabled() ? 1 : 0);
 }
 
 static ssize_t hybridswap_core_enable_store(struct device *dev,
