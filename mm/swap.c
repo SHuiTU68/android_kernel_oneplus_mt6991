@@ -415,40 +415,6 @@ static void __lru_cache_activate_folio(struct folio *folio)
 	local_unlock(&cpu_fbatches.lock);
 }
 
-#ifdef CONFIG_LRU_GEN
-static void folio_inc_refs(struct folio *folio)
-{
-	unsigned long new_flags, old_flags = READ_ONCE(folio->flags);
-
-	if (folio_test_unevictable(folio))
-		return;
-
-	if (!folio_test_referenced(folio)) {
-		folio_set_referenced(folio);
-		return;
-	}
-
-	if (!folio_test_workingset(folio)) {
-		folio_set_workingset(folio);
-		return;
-	}
-
-	/* see the comment on MAX_NR_TIERS */
-	do {
-		new_flags = old_flags & LRU_REFS_MASK;
-		if (new_flags == LRU_REFS_MASK)
-			break;
-
-		new_flags += BIT(LRU_REFS_PGOFF);
-		new_flags |= old_flags & ~LRU_REFS_MASK;
-	} while (!try_cmpxchg(&folio->flags, &old_flags, new_flags));
-}
-#else
-static void folio_inc_refs(struct folio *folio)
-{
-}
-#endif /* CONFIG_LRU_GEN */
-
 /*
  * Mark a page as having seen activity.
  *
@@ -462,13 +428,14 @@ static void folio_inc_refs(struct folio *folio)
 void folio_mark_accessed(struct folio *folio)
 {
 	if (lru_gen_enabled()) {
-		folio_inc_refs(folio);
+		if (!folio_test_unevictable(folio))
+			folio_inc_lru_refs(folio, 0);
 		return;
 	}
 
 	trace_android_vh_mark_page_accessed(folio);
 	if (!folio_test_referenced(folio)) {
-		folio_set_referenced(folio);
+		folio_inc_lru_refs_fast(folio);
 	} else if (folio_test_unevictable(folio)) {
 		/*
 		 * Unevictable pages are on the "LRU_UNEVICTABLE" list. But,
@@ -486,7 +453,7 @@ void folio_mark_accessed(struct folio *folio)
 			folio_activate(folio);
 		else
 			__lru_cache_activate_folio(folio);
-		folio_clear_referenced(folio);
+		folio_reset_lru_refs(folio);
 		workingset_activation(folio);
 	}
 	if (folio_test_idle(folio))
@@ -512,15 +479,6 @@ void folio_add_lru(struct folio *folio)
 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
 
 	trace_android_vh_folio_add_lru(folio);
-	/* see the comment in lru_gen_add_folio() */
-	if (lru_gen_enabled() && !folio_test_unevictable(folio) &&
-	    lru_gen_in_fault() && !(current->flags & PF_MEMALLOC)) {
-		bool bypass = false;
-
-		trace_android_vh_folio_add_lru_folio_activate(folio, &bypass);
-		if (!bypass)
-			folio_set_active(folio);
-	}
 
 	folio_get(folio);
 	local_lock(&cpu_fbatches.lock);
@@ -583,7 +541,7 @@ static void lru_deactivate_file_fn(struct lruvec *lruvec, struct folio *folio)
 
 	lruvec_del_folio(lruvec, folio);
 	folio_clear_active(folio);
-	folio_clear_referenced(folio);
+	folio_reset_lru_refs(folio);
 
 	if (folio_test_writeback(folio) || folio_test_dirty(folio)) {
 		/*
@@ -617,7 +575,7 @@ static void lru_deactivate_fn(struct lruvec *lruvec, struct folio *folio)
 
 		lruvec_del_folio(lruvec, folio);
 		folio_clear_active(folio);
-		folio_clear_referenced(folio);
+		folio_reset_lru_refs(folio);
 		lruvec_add_folio(lruvec, folio);
 
 		__count_vm_events(PGDEACTIVATE, nr_pages);
@@ -635,7 +593,7 @@ static void lru_lazyfree_fn(struct lruvec *lruvec, struct folio *folio)
 
 		lruvec_del_folio(lruvec, folio);
 		folio_clear_active(folio);
-		folio_clear_referenced(folio);
+		folio_reset_lru_refs(folio);
 		/*
 		 * Lazyfree folios are clean anonymous folios.  They have
 		 * the swapbacked flag cleared, to distinguish them from normal

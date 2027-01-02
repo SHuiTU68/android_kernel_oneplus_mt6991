@@ -792,6 +792,27 @@ static inline struct lruvec *folio_lruvec(struct folio *folio)
 	return mem_cgroup_lruvec(memcg, folio_pgdat(folio));
 }
 
+/**
+ * folio_lruvec_live_get - get a live lruvec for a folio under RCU
+ * @folio: the folio
+ *
+ * Return: the lruvec owning the folio, with rcu_read_lock() held.  Pair it
+ * with folio_lruvec_live_put().  The RCU read section keeps the lruvec
+ * (whose memcg may be dying) valid until the put; this tree does not
+ * reparent gen lists on memcg offline, so the folio stays accounted on
+ * its own lruvec.
+ */
+static inline struct lruvec *folio_lruvec_live_get(const struct folio *folio)
+{
+	rcu_read_lock();
+	return folio_lruvec((struct folio *)folio);
+}
+
+static inline void folio_lruvec_live_put(const struct lruvec *lruvec)
+{
+	rcu_read_unlock();
+}
+
 struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p);
 
 struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm);
@@ -1328,6 +1349,15 @@ static inline struct lruvec *folio_lruvec(struct folio *folio)
 {
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	return &pgdat->__lruvec;
+}
+
+static inline struct lruvec *folio_lruvec_live_get(const struct folio *folio)
+{
+	return folio_lruvec(folio);
+}
+
+static inline void folio_lruvec_live_put(const struct lruvec *lruvec)
+{
 }
 
 static inline
