@@ -1495,7 +1495,8 @@ static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
 {
 	unsigned int min_zram_mb;
 	unsigned int max_mb;
-	u64 min_pages;
+	unsigned int keep_ratio;
+	u64 min_pages, keep_pages;
 	bool due;
 
 	if (!crystal_hybridswap_wb_idle_enabled())
@@ -1508,7 +1509,16 @@ static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
 	if (!max_mb)
 		return false;
 	min_pages = (u64)min_zram_mb * CHS_PAGES_PER_MB;
-	if (pressure->resident_pages < min_pages)
+	keep_pages = min_pages;
+	keep_ratio = crystal_hybridswap_wb_idle_keep_ratio();
+	if (keep_ratio) {
+		u64 ratio_pages = div_u64(pressure->total_pages * keep_ratio,
+					  CHS_MAX_WB_IDLE_KEEP_RATIO);
+
+		if (ratio_pages > keep_pages)
+			keep_pages = ratio_pages;
+	}
+	if (pressure->resident_pages < keep_pages)
 		return false;
 
 	mutex_lock(&chs.state_lock);
@@ -3042,6 +3052,22 @@ unsigned int crystal_hybridswap_wb_idle_min_zram_mb(void)
 	return (unsigned int)atomic_read(&chs.wb_idle_min_zram_mb);
 }
 
+int crystal_hybridswap_set_wb_idle_keep_ratio(unsigned long ratio)
+{
+	if (ratio > CHS_MAX_WB_IDLE_KEEP_RATIO)
+		return -EINVAL;
+
+	atomic_set(&chs.wb_idle_keep_ratio, (int)ratio);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_idle_keep_ratio set to %lu\n",
+		ratio);
+	return 0;
+}
+
+unsigned int crystal_hybridswap_wb_idle_keep_ratio(void)
+{
+	return (unsigned int)atomic_read(&chs.wb_idle_keep_ratio);
+}
+
 bool crystal_hybridswap_dev_life(void)
 {
 	return atomic_read(&chs.dev_life) != 0;
@@ -3541,6 +3567,8 @@ static int __init crystal_hybridswap_init(void)
 	atomic_set(&chs.wb_idle_max_mb, CHS_DEFAULT_WB_IDLE_MAX_MB);
 	atomic_set(&chs.wb_idle_min_zram_mb,
 		   CHS_DEFAULT_WB_IDLE_MIN_ZRAM_MB);
+	atomic_set(&chs.wb_idle_keep_ratio,
+		   CHS_DEFAULT_WB_IDLE_KEEP_RATIO);
 	atomic_set(&chs.erm_avail_buffer_enable,
 		   CHS_ERM_AVAIL_BUFFER_DEFAULT_ENABLE);
 	atomic64_set(&chs.quota_day, CHS_DEFAULT_QUOTA_DAY);

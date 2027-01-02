@@ -48,6 +48,13 @@
 #define CHS_MAX_WB_IDLE_MAX_MB			256
 #define CHS_DEFAULT_WB_IDLE_MIN_ZRAM_MB	256
 #define CHS_MAX_WB_IDLE_MIN_ZRAM_MB		16384
+/*
+ * zram-first guard: idle writeback must leave at least this percentage of the
+ * zram device capacity resident in memory.  Cold-page writeback is only a
+ * relief valve for excess cold pages, never the primary swap store.
+ */
+#define CHS_DEFAULT_WB_IDLE_KEEP_RATIO	50
+#define CHS_MAX_WB_IDLE_KEEP_RATIO		100
 #define CHS_WB_IDLE_RETRY_MS			30000
 #define CHS_SWAPD_MAX_LEVEL_NUM		10
 #define CHS_POLICY_RAW_MAX		256
@@ -666,6 +673,7 @@ struct crystal_hybridswap_state {
 	atomic_t wb_idle_interval_sec;
 	atomic_t wb_idle_max_mb;
 	atomic_t wb_idle_min_zram_mb;
+	atomic_t wb_idle_keep_ratio;
 	atomic_t erm_avail_buffer_enable;
 	atomic64_t quota_day;
 	atomic64_t stored_wm_ratio;
@@ -766,6 +774,8 @@ int crystal_hybridswap_set_wb_idle_max_mb(unsigned long mb);
 unsigned int crystal_hybridswap_wb_idle_max_mb(void);
 int crystal_hybridswap_set_wb_idle_min_zram_mb(unsigned long mb);
 unsigned int crystal_hybridswap_wb_idle_min_zram_mb(void);
+int crystal_hybridswap_set_wb_idle_keep_ratio(unsigned long ratio);
+unsigned int crystal_hybridswap_wb_idle_keep_ratio(void);
 void crystal_hybridswap_memcg_set_default_avail_buffers(unsigned int min_mb,
 		unsigned int high_mb);
 bool zram_backing_dev_bound(struct zram *zram);
@@ -787,6 +797,7 @@ enum chs_param_id {
 	CHS_PARAM_WB_IDLE_INTERVAL,
 	CHS_PARAM_WB_IDLE_MAX_MB,
 	CHS_PARAM_WB_IDLE_MIN_ZRAM_MB,
+	CHS_PARAM_WB_IDLE_KEEP_RATIO,
 };
 int chs_param_store(struct device *dev, enum chs_param_id id,
 		    const char *buf, size_t len);

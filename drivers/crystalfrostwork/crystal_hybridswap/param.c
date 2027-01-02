@@ -161,6 +161,14 @@ int chs_param_store(struct device *dev, enum chs_param_id id,
 			return ret;
 		return crystal_hybridswap_set_wb_idle_min_zram_mb(mb);
 	}
+	case CHS_PARAM_WB_IDLE_KEEP_RATIO: {
+		unsigned long ratio;
+
+		ret = kstrtoul(buf, 0, &ratio);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_idle_keep_ratio(ratio);
+	}
 	case CHS_PARAM_ZRAM_INCREASE: {
 		struct crystal_hybridswap_zram *entry;
 		unsigned long val;
