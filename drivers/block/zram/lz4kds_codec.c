@@ -63,12 +63,33 @@ static int kds_encode_impl(const u8 *src, int src_len, u8 *dst, int dst_cap,
 		if (ref == 0xFFFFU || pos - (int)ref > KDS_MAX_OFFSET ||
 		    kds_read32(src + ref) != kds_read32(src + pos)) {
 			/* 步进跳跃：字面量越长，跳跃越大，减少无效查找 */
-			pos += 1 + ((pos - anchor) >> 6);
+			pos += 1 + ((pos - anchor) >> 7);
 			continue;
 		}
 
 		maxlen = src_len - pos;
 		mlen = kds_match_len(src + ref, src + pos, maxlen);
+
+		/*
+		 * 短匹配先看一眼下一字节：若下一位置能匹配得更长，就把当前
+		 * 字节留作字面量，等下一轮以更长匹配输出（懒匹配）。
+		 */
+		if (mlen < 64 && pos + 1 <= limit) {
+			u32 h2 = kds_hash4(src + pos + 1, KDS_HASH_LOG);
+			u32 ref2 = ht[h2];
+
+			if (ref2 != 0xFFFFU && ref2 < (u32)(pos + 1) &&
+			    (u32)(pos + 1) - ref2 <= KDS_MAX_OFFSET &&
+			    kds_read32(src + ref2) == kds_read32(src + pos + 1)) {
+				int ml2 = kds_match_len(src + ref2, src + pos + 1,
+							src_len - pos - 1);
+
+				if (ml2 > mlen) {
+					pos++;
+					continue;
+				}
+			}
+		}
 
 		off = pos - ref;
 		lit = (u32)(pos - anchor);

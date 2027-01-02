@@ -28,9 +28,6 @@ static inline bool zcomp_alg_is_kds(const char *name)
 }
 
 static const char * const backends[] = {
-#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
-	ZCOMP_KDS_NAME,
-#endif
 #if IS_ENABLED(CONFIG_CRYPTO_LZO)
 	"lzo",
 	"lzo-rle",
@@ -46,6 +43,9 @@ static const char * const backends[] = {
 #endif
 #if IS_ENABLED(CONFIG_CRYPTO_ZSTD)
 	"zstd",
+#endif
+#if IS_ENABLED(CONFIG_ZRAM_LZ4KDS)
+	ZCOMP_KDS_NAME,
 #endif
 };
 

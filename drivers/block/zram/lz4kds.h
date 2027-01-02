@@ -39,7 +39,7 @@
 #define KDS_WIRE_MODE_DELTA	1
 
 #define KDS_Q_MAX		4	/* 每个目标位置最多探测的参考候选数 */
-#define KDS_MATCH_MAX		160	/* 单次匹配长度上限，达到即提前收手 */
+#define KDS_MATCH_MAX		KDS_PAGE_SIZE	/* 单次匹配可覆盖整页，长匹配用扩展长度编码 */
 
 #define KDS_DELTA_TARGET_OFF	4096
 #define KDS_DELTA_WINDOW	8192
