@@ -10,7 +10,7 @@
 struct block_device;
 struct zms;
 
-#define ZMS_MAX_PAGES_PER_ZSPAGE 8U
+#define ZMS_MAX_PAGES_PER_ZSPAGE 16U
 #define ZMS_ALIGN_SHIFT 4
 #define ZMS_ALIGN (1U << ZMS_ALIGN_SHIFT)
 #define ZMS_MIN_SIZE ZMS_ALIGN

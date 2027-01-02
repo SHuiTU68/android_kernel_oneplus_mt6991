@@ -3042,6 +3042,19 @@ unsigned int crystal_hybridswap_wb_idle_min_zram_mb(void)
 	return (unsigned int)atomic_read(&chs.wb_idle_min_zram_mb);
 }
 
+int crystal_hybridswap_set_wb_recompress_enable(bool enable)
+{
+	atomic_set(&chs.wb_recompress_enable, enable ? 1 : 0);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_recompress set to %d\n",
+		enable ? 1 : 0);
+	return 0;
+}
+
+bool crystal_hybridswap_wb_recompress_enabled(void)
+{
+	return atomic_read(&chs.wb_recompress_enable) != 0;
+}
+
 bool crystal_hybridswap_dev_life(void)
 {
 	return atomic_read(&chs.dev_life) != 0;
@@ -3541,6 +3554,8 @@ static int __init crystal_hybridswap_init(void)
 	atomic_set(&chs.wb_idle_max_mb, CHS_DEFAULT_WB_IDLE_MAX_MB);
 	atomic_set(&chs.wb_idle_min_zram_mb,
 		   CHS_DEFAULT_WB_IDLE_MIN_ZRAM_MB);
+	atomic_set(&chs.wb_recompress_enable,
+		   CHS_DEFAULT_WB_RECOMPRESS_ENABLE);
 	atomic_set(&chs.erm_avail_buffer_enable,
 		   CHS_ERM_AVAIL_BUFFER_DEFAULT_ENABLE);
 	atomic64_set(&chs.quota_day, CHS_DEFAULT_QUOTA_DAY);

@@ -967,8 +967,36 @@ static ssize_t hybridswap_wb_idle_min_zram_mb_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(hybridswap_wb_idle_min_zram_mb);
 
+
+static ssize_t hybridswap_wb_recompress_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 crystal_hybridswap_wb_recompress_enabled() ? 1 : 0);
+}
+
+static ssize_t hybridswap_wb_recompress_store(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_RECOMPRESS_ENABLE, buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_recompress);
+
+/* Defined in zram_drv.c where struct zram is complete. */
+#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK)
+extern struct device_attribute dev_attr_hybridswap_wb_recompress_stat;
+#endif
+
 static struct attribute *crystal_hybridswap_zram_attrs[] = {
 	&dev_attr_hybridswap_wb_cold_age_sec.attr,
+	&dev_attr_hybridswap_wb_recompress.attr,
+#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK)
+	&dev_attr_hybridswap_wb_recompress_stat.attr,
+#endif
 	&dev_attr_hybridswap_wb_idle_enable.attr,
 	&dev_attr_hybridswap_wb_idle_interval_sec.attr,
 	&dev_attr_hybridswap_wb_idle_max_mb.attr,
