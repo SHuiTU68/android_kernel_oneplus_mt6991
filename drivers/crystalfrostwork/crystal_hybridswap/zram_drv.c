@@ -1088,11 +1088,6 @@ static bool zram_has_backing_pages(struct zram *zram)
 	return false;
 }
 
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-static void comp_algorithm_set(struct zram *zram, u32 prio, const char *alg);
-static void zram_wb_recompress_install_secondary(struct zram *zram);
-#endif
-
 static int zram_set_backing_dev(struct zram *zram, const char *buf, size_t len,
 					bool allow_late)
 {
@@ -1222,9 +1217,6 @@ static int zram_set_backing_dev(struct zram *zram, const char *buf, size_t len,
 		goto out;
 	}
 
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-	zram_wb_recompress_install_secondary(zram);
-#endif
 	zram->bdev = bdev;
 	zram->backing_dev = backing_dev;
 	zram->zms = zms;
@@ -1310,7 +1302,6 @@ struct zram_wb_item {
 	struct zram_wb_snapshot snapshot;
 	struct crystal_sddc_wb_capture native;
 	bool native_sddc;
-	u32 prio;
 };
 
 static int zram_wb_item_class_cmp(const void *lhs, const void *rhs)
@@ -1326,146 +1317,6 @@ static int zram_wb_item_class_cmp(const void *lhs, const void *rhs)
 		return 0;
 	return a->index < b->index ? -1 : 1;
 }
-
-static u32 zram_wb_snapshot_prio(const struct zram_wb_snapshot *snapshot)
-{
-	return (snapshot->flags >> ZRAM_COMP_PRIORITY_BIT1) &
-	       ZRAM_COMP_PRIORITY_MASK;
-}
-
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-/*
- * Highest active secondary compression priority, or ZRAM_MAX_COMPS when only
- * the primary compressor is registered.
- */
-static u32 zram_wb_recompress_target_prio(struct zram *zram)
-{
-	u32 prio;
-
-	for (prio = ZRAM_SECONDARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
-		if (zram->comps[prio])
-			return prio;
-	}
-	return ZRAM_MAX_COMPS;
-}
-
-#define ZRAM_WB_RECOMPRESS_ALG	"zstd"
-
-/*
- * Secondary compressors are normally registered through recomp_algorithm
- * before disksize_store() creates the zcomp instances.  A late-bound
- * writeback device (hybridswap_loop_device written after the daemon already
- * initialized zram) never gets that chance because __comp_algorithm_store()
- * rejects writes to initialized devices, so activate the strongest backend as
- * priority 1 right here.
- *
- * Called with init_lock held for writing.  Swap-in readers only dereference
- * comps[prio] for slots whose priority bits were already programmed, and no
- * slot can carry the new priority before we store recompressed objects, so
- * the NULL -> comp transition is race-free.  Early binds (before disksize)
- * only register the name; disksize_store() then creates the instance like it
- * does for any user-registered secondary algorithm.
- */
-static void zram_wb_recompress_install_secondary(struct zram *zram)
-{
-	struct zcomp *comp;
-	char *alg;
-	int ret;
-
-	if (zram_wb_recompress_target_prio(zram) != ZRAM_MAX_COMPS)
-		return;
-	if (zram->comp_algs[ZRAM_SECONDARY_COMP])
-		return;
-	if (!crystal_hybridswap_wb_recompress_enabled())
-		return;
-	if (!zcomp_available_algorithm(ZRAM_WB_RECOMPRESS_ALG)) {
-		chs_log(CHS_LOG_WARN,
-			"wb_recompress: %s backend unavailable\n",
-			ZRAM_WB_RECOMPRESS_ALG);
-		return;
-	}
-
-	alg = kstrdup(ZRAM_WB_RECOMPRESS_ALG, GFP_KERNEL);
-	if (!alg)
-		return;
-
-	if (!init_done(zram)) {
-		comp_algorithm_set(zram, ZRAM_SECONDARY_COMP, alg);
-		chs_log(CHS_LOG_INFO,
-			"wb_recompress: secondary %s registered for disksize init\n",
-			alg);
-		return;
-	}
-
-	comp = zcomp_create(ZRAM_WB_RECOMPRESS_ALG);
-	if (IS_ERR(comp)) {
-		ret = PTR_ERR(comp);
-		kfree(alg);
-		chs_log(CHS_LOG_WARN,
-			"wb_recompress: %s create failed ret=%d\n",
-			ZRAM_WB_RECOMPRESS_ALG, ret);
-		return;
-	}
-
-	zram->comps[ZRAM_SECONDARY_COMP] = comp;
-	zram->num_active_comps++;
-	comp_algorithm_set(zram, ZRAM_SECONDARY_COMP, alg);
-	chs_log(CHS_LOG_INFO,
-		"wb_recompress: secondary %s activated for late-bound writeback\n",
-		ZRAM_WB_RECOMPRESS_ALG);
-}
-
-/*
- * Try to shrink a captured writeback object with the secondary compressor.
- * ZMS packs objects into 16-byte granularity classes, so this only pays off
- * when the new size drops into a smaller class; the original bytes are kept
- * otherwise.  Decompress cost is fine here because cold pages are written
- * back under a strict budget and zstd decompression on swap-in stays cheap.
- */
-static void zram_wb_try_recompress(struct zram *zram,
-				   struct zram_wb_item *item,
-				   u32 target_prio, void *scratch)
-{
-	struct zcomp_strm *zstrm;
-	unsigned int comp_len_new = 0;
-	u32 orig_prio = item->prio;
-	bool gain;
-	int ret;
-
-	if (!scratch || target_prio >= ZRAM_MAX_COMPS || item->native_sddc ||
-	    item->size <= ZMS_ALIGN || item->size >= PAGE_SIZE ||
-	    orig_prio >= target_prio || !zram->comps[orig_prio] ||
-	    !zram->comps[target_prio])
-		return;
-
-	zstrm = zcomp_stream_get(zram->comps[orig_prio]);
-	ret = zcomp_decompress(zstrm, item->data, item->size, scratch);
-	zcomp_stream_put(zram->comps[orig_prio]);
-	if (ret) {
-		atomic64_inc(&zram->stats.wb_recompress_skipped);
-		return;
-	}
-
-	zstrm = zcomp_stream_get(zram->comps[target_prio]);
-	ret = zcomp_compress(zstrm, scratch, &comp_len_new);
-	gain = !ret && comp_len_new >= ZMS_MIN_SIZE &&
-	       zms_size_to_class(comp_len_new) <
-	       zms_size_to_class(item->size);
-	if (gain)
-		memcpy(item->data, zstrm->buffer, comp_len_new);
-	zcomp_stream_put(zram->comps[target_prio]);
-
-	if (ret || !gain) {
-		atomic64_inc(&zram->stats.wb_recompress_skipped);
-		return;
-	}
-
-	item->size = comp_len_new;
-	item->prio = target_prio;
-	atomic64_inc(&zram->stats.wb_recompress_pages);
-	atomic64_add(comp_len_new, &zram->stats.wb_recompress_saved_bytes);
-}
-#endif /* CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP */
 
 static bool zram_zms_gc_should_run(const struct zms_stats *stats)
 {
@@ -1943,8 +1794,6 @@ static int zram_writeback_pages(struct zram *zram, int mode,
 	bool auto_normal = auto_req && (mode & HYBRIDSWAP_NORMAL_WRITEBACK);
 	ktime_t auto_now = 0;
 	unsigned int i;
-	void *wb_scratch = NULL;
-	u32 wb_target_prio = ZRAM_MAX_COMPS;
 
 	if (wb_stats)
 		memset(wb_stats, 0, sizeof(*wb_stats));
@@ -2031,16 +1880,6 @@ static int zram_writeback_pages(struct zram *zram, int mode,
 			"writeback batch alloc buffers failed ret=%d\n", ret);
 		goto release_items;
 	}
-
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-	if (crystal_hybridswap_wb_recompress_enabled()) {
-		wb_scratch = (void *)__get_free_page(GFP_KERNEL);
-		if (!wb_scratch)
-			chs_log_ratelimited(CHS_LOG_INFO,
-				"writeback recompress scratch alloc failed; continuing without\n");
-		wb_target_prio = zram_wb_recompress_target_prio(zram);
-	}
-#endif
 
 	while (nr_pages != 0) {
 		unsigned int batch_limit;
@@ -2184,12 +2023,6 @@ static int zram_writeback_pages(struct zram *zram, int mode,
 				continue;
 			}
 
-			items[batch_count].prio =
-				zram_wb_snapshot_prio(&items[batch_count].snapshot);
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-			zram_wb_try_recompress(zram, &items[batch_count],
-					       wb_target_prio, wb_scratch);
-#endif
 			items[batch_count].index = cur_index;
 			items[batch_count].handle = (unsigned long)cur_index + 1;
 			batch_count++;
@@ -2297,7 +2130,7 @@ scan_next:
 				}
 
 				wb_memcg_id = zram->table[cur_index].memcg_id;
-				prio = item->prio;
+				prio = zram_get_priority(zram, cur_index);
 				huge = zram_test_flag(zram, cur_index, ZRAM_HUGE) ||
 					(item->snapshot.sddc.kind != CRYSTAL_SDDC_NONE &&
 					 item->size == PAGE_SIZE);
@@ -2375,10 +2208,6 @@ scan_next:
 			break;
 	}
 
-#ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
-	if (wb_scratch)
-		free_page((unsigned long)wb_scratch);
-#endif
 	zram_writeback_free_buffers(items, ZRAM_WB_BATCH_MAX);
 release_items:
 	kfree(items);
@@ -3498,30 +3327,6 @@ static ssize_t sddc_stat_show(struct device *dev,
 }
 
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK
-
-/*
- * Per-zram writeback recompression counters; saved_bytes mirrors the ZMS
- * stored_bytes delta, i.e. flash space actually saved by recompression.
- */
-static ssize_t hybridswap_wb_recompress_stat_show(struct device *dev,
-						  struct device_attribute *attr,
-						  char *buf)
-{
-	struct zram *zram = dev_to_zram(dev);
-
-	return scnprintf(buf, PAGE_SIZE,
-		"pages: %lld\n"
-		"skipped: %lld\n"
-		"saved_bytes: %lld\n",
-		atomic64_read(&zram->stats.wb_recompress_pages),
-		atomic64_read(&zram->stats.wb_recompress_skipped),
-		atomic64_read(&zram->stats.wb_recompress_saved_bytes));
-}
-/* Referenced by the crystal_hybridswap zram attribute group in zram_bridge.c. */
-struct device_attribute dev_attr_hybridswap_wb_recompress_stat =
-	__ATTR(hybridswap_wb_recompress_stat, 0444,
-	       hybridswap_wb_recompress_stat_show, NULL);
-
 #define FOUR_K(x) ((x) * (1 << (PAGE_SHIFT - 12)))
 static ssize_t bd_stat_show(struct device *dev,
 		struct device_attribute *attr, char *buf)

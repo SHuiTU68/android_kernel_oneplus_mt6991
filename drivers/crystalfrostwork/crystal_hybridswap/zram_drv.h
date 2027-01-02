@@ -144,9 +144,6 @@ struct zram_stats {
 	atomic64_t bd_write_last_slow_index;
 	atomic64_t bd_write_last_slow_ret;
 	atomic64_t bd_write_last_slow_ns;
-	atomic64_t wb_recompress_pages;		/* writeback pages recompressed */
-	atomic64_t wb_recompress_skipped;	/* recompression attempts without class gain */
-	atomic64_t wb_recompress_saved_bytes;	/* bytes removed by recompression */
 	atomic64_t batchin_runs;
 	atomic64_t batchin_pages;
 	atomic64_t batchin_failures;

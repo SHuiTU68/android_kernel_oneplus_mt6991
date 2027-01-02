@@ -161,14 +161,6 @@ int chs_param_store(struct device *dev, enum chs_param_id id,
 			return ret;
 		return crystal_hybridswap_set_wb_idle_min_zram_mb(mb);
 	}
-	case CHS_PARAM_WB_RECOMPRESS_ENABLE: {
-		bool val;
-
-		ret = kstrtobool(buf, &val);
-		if (ret)
-			return ret;
-		return crystal_hybridswap_set_wb_recompress_enable(val);
-	}
 	case CHS_PARAM_ZRAM_INCREASE: {
 		struct crystal_hybridswap_zram *entry;
 		unsigned long val;
