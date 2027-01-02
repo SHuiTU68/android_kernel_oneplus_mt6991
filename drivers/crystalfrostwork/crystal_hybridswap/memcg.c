@@ -2505,6 +2505,7 @@ static struct cftype crystal_hybridswap_memcg_files[] = {
 #endif
 	{ .name = "force_swapin", .write_s64 = memcg_force_swapin_write },
 	{ .name = "force_swapout", .write_s64 = memcg_force_swapout_write },
+	{ .name = "force_writeback", .write_s64 = memcg_force_swapout_write },
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_LEGACY_EMPTY_APIS
 	{
 		.name = "psi",
@@ -2568,6 +2569,18 @@ static struct cftype crystal_hybridswap_memcg_files[] = {
 #endif
 	{ }
 };
+
+void crystal_hybridswap_memcg_set_default_avail_buffers(unsigned int min_mb,
+		unsigned int high_mb)
+{
+	if (!min_mb || !high_mb || high_mb < min_mb)
+		return;
+
+	if (!atomic_read(&swapd_min_avail_buffers))
+		atomic_set(&swapd_min_avail_buffers, min_mb);
+	if (!atomic_read(&swapd_high_avail_buffers))
+		atomic_set(&swapd_high_avail_buffers, high_mb);
+}
 
 int crystal_hybridswap_memcg_init(void)
 {

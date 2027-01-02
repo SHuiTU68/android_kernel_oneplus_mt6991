@@ -23,6 +23,7 @@
 #include <linux/percpu_counter.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/sched.h>
 #include <linux/wait.h>
@@ -38,6 +39,8 @@
 #define ZMS_STAT_COUNTER_BATCH		32
 #define ZMS_DIRTY_HARD_MAX_PAGES	(SZ_8M >> PAGE_SHIFT)
 #define ZMS_DIRTY_FLUSH_DELAY_MS	20U
+#define ZMS_DISCARD_BATCH	128U
+#define ZMS_DISCARD_DELAY_MS	200U
 #define ZMS_HANDLE_LOCK_BITS		8
 #define ZMS_HANDLE_LOCKS		(1U << ZMS_HANDLE_LOCK_BITS)
 #define ZMS_PIN_DROP_DATA		(1 << 26)
@@ -160,6 +163,13 @@ struct zms {
 	spinlock_t handle_locks[ZMS_HANDLE_LOCKS];
 	struct work_struct free_work;
 	struct delayed_work flush_work;
+	struct delayed_work discard_work;
+	unsigned long discard_blocks[ZMS_DISCARD_BATCH];
+	unsigned int discard_count;
+	bool discard_enabled;
+	atomic64_t discard_blocks_freed;
+	atomic64_t discard_ios;
+	atomic64_t discard_failed;
 	atomic64_t physical_read_pages;
 	atomic64_t physical_read_ios;
 	atomic64_t physical_read_failed_pages;
@@ -1164,13 +1174,143 @@ static unsigned int zms_alloc_disk_partial_run(struct zms *zms,
 	return ret;
 }
 
+static int zms_discard_block_cmp(const void *a, const void *b)
+{
+	unsigned long ba = *(const unsigned long *)a;
+	unsigned long bb = *(const unsigned long *)b;
+
+	if (ba == bb)
+		return 0;
+	return ba < bb ? -1 : 1;
+}
+
+static void zms_discard_clear_blocks(struct zms *zms,
+				     const unsigned long *blocks,
+				     unsigned int count)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (!count)
+		return;
+
+	spin_lock_irqsave(&zms->alloc_lock, flags);
+	for (i = 0; i < count; i++) {
+		if (WARN_ON_ONCE(blocks[i] < ZMS_BLOCK_RESERVED ||
+				 blocks[i] >= zms->nr_blocks))
+			continue;
+		__clear_bit(blocks[i], zms->block_bitmap);
+	}
+	spin_unlock_irqrestore(&zms->alloc_lock, flags);
+}
+
+/*
+ * Freed ZMS blocks are discarded (TRIM / loop punch-hole) in batches.  The
+ * block bitmap bit stays set until the discard completes so the allocator can
+ * never hand out a block whose discard is still in flight.  Physical space is
+ * already accounted as free when the block is queued.
+ */
+static void zms_discard_workfn(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct zms *zms = container_of(dwork, struct zms, discard_work);
+	unsigned long blocks[ZMS_DISCARD_BATCH];
+	unsigned int count, i;
+	unsigned long flags;
+	sector_t gran_sectors;
+
+	if (READ_ONCE(zms->destroying))
+		return;
+
+	spin_lock_irqsave(&zms->alloc_lock, flags);
+	count = zms->discard_count;
+	if (count)
+		memcpy(blocks, zms->discard_blocks,
+		       count * sizeof(blocks[0]));
+	zms->discard_count = 0;
+	spin_unlock_irqrestore(&zms->alloc_lock, flags);
+	if (!count)
+		return;
+
+	sort(blocks, count, sizeof(blocks[0]), zms_discard_block_cmp, NULL);
+	gran_sectors = bdev_discard_granularity(zms->bdev) >> SECTOR_SHIFT;
+	if (!gran_sectors)
+		gran_sectors = 1;
+
+	for (i = 0; i < count; ) {
+		unsigned int end = i + 1;
+		sector_t start, nr_sectors;
+		int ret;
+
+		while (end < count && blocks[end] <= blocks[end - 1] + 1)
+			end++;
+		start = zms_block_sector(blocks[i]);
+		nr_sectors = (sector_t)(blocks[end - 1] - blocks[i] + 1) <<
+			     (PAGE_SHIFT - SECTOR_SHIFT);
+		if (!(start % gran_sectors) &&
+		    !(nr_sectors % gran_sectors)) {
+			ret = blkdev_issue_discard(zms->bdev, start,
+						   nr_sectors, GFP_NOIO);
+			atomic64_inc(&zms->discard_ios);
+			if (ret) {
+				atomic64_inc(&zms->discard_failed);
+				if (ret == -EOPNOTSUPP || ret == -EINVAL) {
+					WRITE_ONCE(zms->discard_enabled, false);
+					pr_info_ratelimited("zms discard unsupported ret=%d, disabled\n",
+							    ret);
+				} else {
+					pr_warn_ratelimited("zms discard failed block=%lu len=%llu ret=%d\n",
+						blocks[i],
+						(unsigned long long)nr_sectors,
+						ret);
+				}
+			}
+		} else {
+			atomic64_inc(&zms->discard_failed);
+		}
+		i = end;
+	}
+
+	zms_discard_clear_blocks(zms, blocks, count);
+}
+
+static void zms_flush_discards(struct zms *zms)
+{
+	if (!test_bit(WORK_STRUCT_PENDING_BIT,
+		      work_data_bits(&zms->discard_work.work)))
+		return;
+	flush_delayed_work(&zms->discard_work);
+}
+
 static void zms_free_disk_block(struct zms *zms, unsigned long block)
 {
 	unsigned long flags;
+	bool queued = false;
+
+	if (WARN_ON_ONCE(block < ZMS_BLOCK_RESERVED ||
+			 block >= zms->nr_blocks))
+		return;
 
 	spin_lock_irqsave(&zms->alloc_lock, flags);
-	zms_free_disk_block_locked(zms, block);
+	if (READ_ONCE(zms->discard_enabled) &&
+	    !READ_ONCE(zms->destroying) &&
+	    test_bit(block, zms->block_bitmap) &&
+	    zms->discard_count < ZMS_DISCARD_BATCH) {
+		zms->discard_blocks[zms->discard_count++] = block;
+		zms_stat_add(zms, ZMS_STAT_USED_BLOCKS, -1);
+		queued = true;
+	} else {
+		zms_free_disk_block_locked(zms, block);
+	}
 	spin_unlock_irqrestore(&zms->alloc_lock, flags);
+
+	if (queued) {
+		atomic64_inc(&zms->discard_blocks_freed);
+		if (!delayed_work_pending(&zms->discard_work))
+			queue_delayed_work(system_unbound_wq,
+					   &zms->discard_work,
+					   msecs_to_jiffies(ZMS_DISCARD_DELAY_MS));
+	}
 }
 
 static void zms_mark_dirty_locked(struct zms *zms, struct zms_block *block,
@@ -1495,6 +1635,11 @@ static struct zms_block *zms_find_block_locked(struct zms *zms,
 	struct zms_block *block;
 	unsigned int reclaimed;
 
+	block = zms_find_available_block_locked(class);
+	if (block)
+		return block;
+
+	zms_flush_discards(zms);
 	block = zms_find_available_block_locked(class);
 	if (block)
 		return block;
@@ -1942,6 +2087,10 @@ struct zms *zms_create(struct block_device *bdev, unsigned long nr_blocks,
 	spin_lock_init(&zms->alloc_lock);
 	INIT_WORK(&zms->free_work, zms_free_workfn);
 	INIT_DELAYED_WORK(&zms->flush_work, zms_flush_workfn);
+	INIT_DELAYED_WORK(&zms->discard_work, zms_discard_workfn);
+	zms->discard_enabled = bdev_max_discard_sectors(bdev) > 0 &&
+			       bdev_discard_granularity(bdev) <= PAGE_SIZE &&
+			       bdev_discard_alignment(bdev) == 0;
 	zms_init_dirty_watermarks(zms);
 	for (i = 0; i < ARRAY_SIZE(zms->handle_locks); i++)
 		spin_lock_init(&zms->handle_locks[i]);
@@ -2070,6 +2219,7 @@ void zms_destroy(struct zms *zms)
 	zms->destroying = true;
 	spin_unlock_irqrestore(&zms->pending_lock, flags);
 	cancel_delayed_work_sync(&zms->flush_work);
+	cancel_delayed_work_sync(&zms->discard_work);
 	if (READ_ONCE(zms->ready))
 		zms_flush_to(zms, 0, GFP_NOIO, &io);
 	cancel_work_sync(&zms->free_work);

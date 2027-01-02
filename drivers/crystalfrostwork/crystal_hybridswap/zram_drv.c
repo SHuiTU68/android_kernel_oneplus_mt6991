@@ -1014,6 +1014,11 @@ static ssize_t writeback_limit_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
 }
 
+bool zram_backing_dev_bound(struct zram *zram)
+{
+	return zram && READ_ONCE(zram->backing_dev) != NULL;
+}
+
 static void reset_bdev(struct zram *zram)
 {
 	struct block_device *bdev;
@@ -1031,6 +1036,7 @@ static void reset_bdev(struct zram *zram)
 	zram->backing_dev = NULL;
 	zram->bdev = NULL;
 	zram->disk->fops = &zram_devops;
+	crystal_hybridswap_update_auto_policy();
 }
 
 static ssize_t backing_dev_show(struct device *dev,
@@ -1223,6 +1229,7 @@ static int zram_set_backing_dev(struct zram *zram, const char *buf, size_t len,
 		"%s backing_dev bind success path=%s pages=%lu\n",
 		late_bind ? "late" : "early", path, nr_pages);
 	kfree(file_name);
+	crystal_hybridswap_update_auto_policy();
 
 	return 0;
 out:
@@ -1569,7 +1576,7 @@ static bool zram_auto_writeback_page_cold(struct zram *zram, u32 index,
 	}
 
 	zram_record_auto_wb_age(zram, age_ms);
-	if (age_ms < ZRAM_AUTO_WB_COLD_AGE_MS)
+	if (age_ms < (s64)crystal_hybridswap_wb_cold_age_ms())
 		return false;
 
 	zram_set_flag(zram, index, ZRAM_IDLE);
@@ -1835,7 +1842,7 @@ static int zram_writeback_pages(struct zram *zram, int mode,
 	if (auto_normal) {
 		auto_now = ktime_get_boottime();
 		atomic64_set(&zram->stats.auto_wb_cold_age_ms,
-			     ZRAM_AUTO_WB_COLD_AGE_MS);
+			     crystal_hybridswap_wb_cold_age_ms());
 	}
 
 	{

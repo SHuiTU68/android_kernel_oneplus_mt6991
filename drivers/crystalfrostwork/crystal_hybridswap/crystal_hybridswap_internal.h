@@ -35,6 +35,9 @@
 #define CHS_DEFAULT_ZRAM_WM_RATIO	75
 #define CHS_DEFAULT_STORED_WM_RATIO	CHS_DEFAULT_ZRAM_WM_RATIO
 #define CHS_DEFAULT_QUOTA_DAY		0x280000000ULL
+#define CHS_DEFAULT_WB_COLD_AGE_SEC	180
+#define CHS_MIN_WB_COLD_AGE_SEC		10
+#define CHS_MAX_WB_COLD_AGE_SEC		86400
 #define CHS_SWAPD_MAX_LEVEL_NUM		10
 #define CHS_POLICY_RAW_MAX		256
 #define CHS_PRESSURE_REASON_MAX		32
@@ -45,7 +48,7 @@
 #define CHS_PRESSURE_CRITICAL		2
 #define CHS_PRESSURE_LEVELS		3
 #define CHS_PAGES_PER_MB		(SZ_1M >> PAGE_SHIFT)
-#define CHS_POLICY_WAKE_MAX_WRITEBACK_MB	128
+#define CHS_POLICY_WAKE_MAX_WRITEBACK_MB	64
 #define CHS_FORCE_GLOBAL_SCAN_PAGES	S64_MAX
 #define CHS_AUTO_POLICY_NORMAL_INTERVAL_MS	5000
 #define CHS_AUTO_POLICY_LOW_INTERVAL_MS		1000
@@ -53,7 +56,7 @@
 #define CHS_AUTO_POLICY_EMPTY_BACKOFF_BASE_MS	5000
 #define CHS_AUTO_POLICY_EMPTY_BACKOFF_MAX_MS	60000
 #define CHS_AUTO_POLICY_WINDOW_MS		60000
-#define CHS_AUTO_POLICY_WINDOW_MAX_WRITEBACK_MB	256
+#define CHS_AUTO_POLICY_WINDOW_MAX_WRITEBACK_MB	128
 #define CHS_AUTO_MEMCG_MAX_CANDIDATES		4
 #define CHS_AUTO_MEMCG_MAX_WRITEBACK_MB		32
 #define CHS_QUOTA_WINDOW_MS			(24UL * 60UL * 60UL * 1000UL)
@@ -647,6 +650,7 @@ struct crystal_hybridswap_state {
 	atomic_t swapd_pause;
 	atomic_t dev_life;
 	atomic_t loglevel;
+	atomic_t wb_cold_age_sec;
 	atomic_t erm_avail_buffer_enable;
 	atomic64_t quota_day;
 	atomic64_t stored_wm_ratio;
@@ -736,6 +740,11 @@ int crystal_hybridswap_loglevel(void);
 void crystal_hybridswap_set_quota_day(u64 quota);
 u64 crystal_hybridswap_quota_day(void);
 int crystal_hybridswap_set_loop_device(const char *buf, size_t len);
+int crystal_hybridswap_set_wb_cold_age_sec(unsigned long sec);
+unsigned long crystal_hybridswap_wb_cold_age_ms(void);
+void crystal_hybridswap_memcg_set_default_avail_buffers(unsigned int min_mb,
+		unsigned int high_mb);
+bool zram_backing_dev_bound(struct zram *zram);
 ssize_t crystal_hybridswap_get_loop_device(char *buf);
 void crystal_hybridswap_record_loop_device_bind(int ret);
 
@@ -749,6 +758,7 @@ enum chs_param_id {
 	CHS_PARAM_DEV_LIFE,
 	CHS_PARAM_QUOTA_DAY,
 	CHS_PARAM_ZRAM_INCREASE,
+	CHS_PARAM_WB_COLD_AGE,
 };
 int chs_param_store(struct device *dev, enum chs_param_id id,
 		    const char *buf, size_t len);

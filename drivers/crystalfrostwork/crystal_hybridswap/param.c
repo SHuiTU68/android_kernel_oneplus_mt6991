@@ -121,6 +121,14 @@ int chs_param_store(struct device *dev, enum chs_param_id id,
 		crystal_hybridswap_set_quota_day(val);
 		return 0;
 	}
+	case CHS_PARAM_WB_COLD_AGE: {
+		unsigned long sec;
+
+		ret = kstrtoul(buf, 0, &sec);
+		if (ret)
+			return ret;
+		return crystal_hybridswap_set_wb_cold_age_sec(sec);
+	}
 	case CHS_PARAM_ZRAM_INCREASE: {
 		struct crystal_hybridswap_zram *entry;
 		unsigned long val;

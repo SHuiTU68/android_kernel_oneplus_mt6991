@@ -874,7 +874,26 @@ static ssize_t hybridswap_zram_increase_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(hybridswap_zram_increase);
 
+static ssize_t hybridswap_wb_cold_age_sec_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lu\n",
+			 crystal_hybridswap_wb_cold_age_ms() / 1000UL);
+}
+
+static ssize_t hybridswap_wb_cold_age_sec_store(struct device *dev,
+					    struct device_attribute *attr,
+					    const char *buf, size_t len)
+{
+	int ret = chs_param_store(dev, CHS_PARAM_WB_COLD_AGE, buf, len);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(hybridswap_wb_cold_age_sec);
+
 static struct attribute *crystal_hybridswap_zram_attrs[] = {
+	&dev_attr_hybridswap_wb_cold_age_sec.attr,
 	&dev_attr_hybridswap_enable.attr,
 	&dev_attr_hybridswap_core_enable.attr,
 	&dev_attr_hybridswap_swapd_pause.attr,

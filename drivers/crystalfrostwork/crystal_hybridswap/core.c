@@ -1585,7 +1585,8 @@ static bool crystal_hybridswap_has_zram_writeback(void)
 
 	mutex_lock(&chs.zram_lock);
 	list_for_each_entry(entry, &chs.zram_list, node) {
-		if (entry->dev && entry->zram && entry->writeback) {
+		if (entry->dev && entry->zram && entry->writeback &&
+		    zram_backing_dev_bound(entry->zram)) {
 			has_zram = true;
 			break;
 		}
@@ -2850,6 +2851,21 @@ void crystal_hybridswap_set_dev_life(unsigned int level)
 	crystal_hybridswap_update_auto_policy();
 }
 
+int crystal_hybridswap_set_wb_cold_age_sec(unsigned long sec)
+{
+	if (sec < CHS_MIN_WB_COLD_AGE_SEC || sec > CHS_MAX_WB_COLD_AGE_SEC)
+		return -EINVAL;
+
+	atomic_set(&chs.wb_cold_age_sec, (int)sec);
+	chs_log(CHS_LOG_INFO, "hybridswap_wb_cold_age_sec set to %lu\n", sec);
+	return 0;
+}
+
+unsigned long crystal_hybridswap_wb_cold_age_ms(void)
+{
+	return (unsigned long)atomic_read(&chs.wb_cold_age_sec) * 1000UL;
+}
+
 bool crystal_hybridswap_dev_life(void)
 {
 	return atomic_read(&chs.dev_life) != 0;
@@ -3288,6 +3304,22 @@ int crystal_hybridswap_queue_force_swapin(u64 target_cgroup_id,
 	return 0;
 }
 
+static unsigned int crystal_hybridswap_default_avail_min_mb(void)
+{
+	unsigned long total_mb = totalram_pages() >> (20 - PAGE_SHIFT);
+	unsigned long min_mb;
+
+	min_mb = total_mb / 16;
+	if (min_mb < 512)
+		min_mb = 512;
+	if (min_mb > 2048)
+		min_mb = 2048;
+	if (total_mb && min_mb > total_mb / 2)
+		min_mb = max_t(unsigned long, total_mb / 4, 64);
+
+	return (unsigned int)min_mb;
+}
+
 static int __init crystal_hybridswap_init(void)
 {
 	int ret;
@@ -3301,11 +3333,32 @@ static int __init crystal_hybridswap_init(void)
 	INIT_DELAYED_WORK(&chs.policy_work, crystal_hybridswap_policy_workfn);
 	crystal_hybridswap_stats_init(&chs.stats);
 
-	atomic_set(&chs.enabled, 0);
-	atomic_set(&chs.core_enabled, 0);
+	{
+		unsigned int default_min_mb =
+			crystal_hybridswap_default_avail_min_mb();
+		unsigned int default_high_mb = default_min_mb * 2;
+
+		/*
+		 * Out-of-box automatic writeback: vendor user space normally
+		 * writes memory.avail_buffers; on generic ROMs nobody does and
+		 * the policy stays inactive forever.  Seed RAM-derived watermarks
+		 * (still overridable by memory.avail_buffers) and enable the core
+		 * policy by default so writeback starts once a backing device is
+		 * bound.  dev_life=1 caps automatic budget and quota to 75% to
+		 * soften flash wear.
+		 */
+		atomic64_set(&chs.stats.avail_buffers_last_min,
+			     default_min_mb);
+		atomic64_set(&chs.stats.avail_buffers_last_high,
+			     default_high_mb);
+	}
+
+	atomic_set(&chs.enabled, 1);
+	atomic_set(&chs.core_enabled, 1);
 	atomic_set(&chs.swapd_pause, 0);
-	atomic_set(&chs.dev_life, 0);
+	atomic_set(&chs.dev_life, 1);
 	atomic_set(&chs.loglevel, CHS_LOG_MAX);
+	atomic_set(&chs.wb_cold_age_sec, CHS_DEFAULT_WB_COLD_AGE_SEC);
 	atomic_set(&chs.erm_avail_buffer_enable,
 		   CHS_ERM_AVAIL_BUFFER_DEFAULT_ENABLE);
 	atomic64_set(&chs.quota_day, CHS_DEFAULT_QUOTA_DAY);
@@ -3395,6 +3448,14 @@ static int __init crystal_hybridswap_init(void)
 		destroy_workqueue(chs.wq);
 		chs.wq = NULL;
 		return ret;
+	}
+
+	{
+		unsigned int default_min_mb =
+			crystal_hybridswap_default_avail_min_mb();
+
+		crystal_hybridswap_memcg_set_default_avail_buffers(
+			default_min_mb, default_min_mb * 2);
 	}
 
 	ret = zram_driver_init();
