@@ -4375,9 +4375,7 @@ static int shmem_fill_super(struct super_block *sb, struct fs_context *fc)
 #ifdef CONFIG_TMPFS_POSIX_ACL
 	sb->s_flags |= SB_POSIXACL;
 #endif
-	uuid_t uuid;
-	uuid_gen(&uuid);
-	super_set_uuid(sb, uuid.b, sizeof(uuid));
+	uuid_gen(&sb->s_uuid);
 
 #ifdef CONFIG_TMPFS_QUOTA
 	if (ctx->seen & SHMEM_SEEN_QUOTA) {
