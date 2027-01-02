@@ -63,6 +63,7 @@ config ZRAM_DEF_COMP
 config ZRAM_LZ4KDS
 	bool "LZ4KDS SDDC cross-page dedup/delta compression backend"
 	depends on ZRAM
+	select CRYPTO_ACOMP2
 	help
 	  Add the "lz4kds" zram compression backend, which combines the LZ4KD
 	  page codec with a resident SDDC layer: four-state slots
@@ -74,7 +75,10 @@ config ZRAM_LZ4KDS
 	  Select it at runtime via
 	      echo lz4kds > /sys/block/zram0/comp_algorithm
 	  before setting disksize, or make it the default with
-	  ZRAM_DEF_COMP_LZ4KDS.
+	  ZRAM_DEF_COMP_LZ4KDS.  The LZ4KD page codec is also registered as
+	  the standard crypto compression algorithm "lz4kds" (comp and scomp),
+	  so it shows up in /proc/crypto and can be selected by userspace
+	  tools that enumerate compression algorithms.
 
 	  Requires a 4 KiB page size. Writeback is supported (pages are
 	  written back decompressed); device recompression is disabled while

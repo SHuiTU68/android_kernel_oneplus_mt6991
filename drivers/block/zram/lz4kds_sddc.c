@@ -98,14 +98,6 @@ struct lz4kds_stats {
 	u64 async_frees;
 	u64 probation_marks;
 	u64 excluded_marks;
-	u64 read_calls;
-	u64 read_none;
-	u64 read_ref;
-	u64 read_alias;
-	u64 read_delta;
-	u64 read_errors;
-	u64 bad_header;
-	u64 bad_cookie;
 };
 
 /* 孤儿引用：源槽位被覆写后，其压缩流句柄的“接力持有者” */
@@ -143,6 +135,20 @@ struct lz4kds_dev {
 	u64 orphan_refs;
 	u64 orphan_bytes;
 	struct lz4kds_stats st;
+
+	/*
+	 * 读路径统计单独用原子计数：读回时调用者已持有 zram 槽位锁，
+	 * NONE/REF 快速路径无需再获取全局 kds->lock，避免多核换入时的
+	 * 单锁争用。ALIAS/DELTA 仍需 d->lock 解析源/孤儿引用。
+	 */
+	atomic64_t read_calls;
+	atomic64_t read_none;
+	atomic64_t read_ref;
+	atomic64_t read_alias;
+	atomic64_t read_delta;
+	atomic64_t read_errors;
+	atomic64_t bad_header;
+	atomic64_t bad_cookie;
 };
 
 /* 后台 worker 的私有暂存区（只在该 worker 内使用，kvzalloc） */
@@ -669,29 +675,33 @@ int lz4kds_read_page(struct zram *zram, u32 index, unsigned long handle,
 	u32 slen = 0, st;
 	int ret;
 
-	spin_lock(&d->lock);
+	if (!d || index >= d->nr_slots)
+		return -ENOENT;
+
+	/*
+	 * 调用者持有对应 zram 槽位锁，所有对该槽位 d->meta[index] 的写入
+	 * （slot_store/slot_free/worker 提交）也都持有同一槽位锁，因此这里
+	 * 可以无锁读取槽位元数据。
+	 */
 	m = d->meta[index];
 	st = meta_state(&m);
-	if (st == KDS_FREE) {
-		spin_unlock(&d->lock);
+	atomic64_inc(&d->read_calls);
+	if (st == KDS_FREE)
 		return -ENOENT;
-	}
-	d->st.read_calls++;
 
 	switch (st) {
 	case KDS_NONE:
-		d->st.read_none++;
-		spin_unlock(&d->lock);
+		atomic64_inc(&d->read_none);
 		return kds_decode_payload(zram, handle, size, dst);
 	case KDS_REF:
-		d->st.read_ref++;
-		spin_unlock(&d->lock);
+		atomic64_inc(&d->read_ref);
 		return kds_decode_payload(zram, handle, size, dst);
 	case KDS_ALIAS:
-		d->st.read_alias++;
+		atomic64_inc(&d->read_alias);
+		spin_lock(&d->lock);
 		if (!kds_resolve_locked(d, m.src, m.src_gen, &sh, &slen)) {
-			d->st.read_errors++;
 			spin_unlock(&d->lock);
+			atomic64_inc(&d->read_errors);
 			return -EIO;
 		}
 		spin_unlock(&d->lock);
@@ -702,10 +712,11 @@ int lz4kds_read_page(struct zram *zram, u32 index, unsigned long handle,
 		u8 *blob, *ref;
 		int tl = 0;
 
-		d->st.read_delta++;
+		atomic64_inc(&d->read_delta);
+		spin_lock(&d->lock);
 		if (!kds_resolve_locked(d, m.src, m.src_gen, &sh, &slen)) {
-			d->st.read_errors++;
 			spin_unlock(&d->lock);
+			atomic64_inc(&d->read_errors);
 			return -EIO;
 		}
 		spin_unlock(&d->lock);
@@ -736,22 +747,17 @@ int lz4kds_read_page(struct zram *zram, u32 index, unsigned long handle,
 		return 0;
 	}
 	default:
-		d->st.read_errors++;
-		spin_unlock(&d->lock);
+		atomic64_inc(&d->read_errors);
 		return -EIO;
 	}
 
 bad_header:
-	spin_lock(&d->lock);
-	d->st.bad_header++;
-	d->st.read_errors++;
-	spin_unlock(&d->lock);
+	atomic64_inc(&d->bad_header);
+	atomic64_inc(&d->read_errors);
 	return -EIO;
 bad_cookie:
-	spin_lock(&d->lock);
-	d->st.bad_cookie++;
-	d->st.read_errors++;
-	spin_unlock(&d->lock);
+	atomic64_inc(&d->bad_cookie);
+	atomic64_inc(&d->read_errors);
 	return -EIO;
 }
 
@@ -1204,6 +1210,8 @@ static void kds_orphan_free(void *element, void *pool_data)
 
 int lz4kds_init(void)
 {
+	int ret;
+
 	lz4kds_orphan_cache = kmem_cache_create("lz4kds_orphan",
 						sizeof(struct lz4kds_orphan), 0,
 						SLAB_HWCACHE_ALIGN, NULL);
@@ -1215,11 +1223,19 @@ int lz4kds_init(void)
 		lz4kds_orphan_cache = NULL;
 		return -ENOMEM;
 	}
-	return 0;
+	ret = lz4kds_codec_register();
+	if (ret) {
+		destroy_workqueue(lz4kds_wq);
+		lz4kds_wq = NULL;
+		kmem_cache_destroy(lz4kds_orphan_cache);
+		lz4kds_orphan_cache = NULL;
+	}
+	return ret;
 }
 
 void lz4kds_exit(void)
 {
+	lz4kds_codec_unregister();
 	if (lz4kds_wq) {
 		destroy_workqueue(lz4kds_wq);
 		lz4kds_wq = NULL;
@@ -1369,7 +1385,13 @@ ssize_t lz4kds_stat_show(struct zram *zram, char *buf)
 	sz += scnprintf(buf + sz, PAGE_SIZE - sz, "probation_marks: %llu excluded_marks: %llu\n",
 			 s.probation_marks, s.excluded_marks);
 	sz += scnprintf(buf + sz, PAGE_SIZE - sz, "read: calls=%llu none=%llu ref=%llu alias=%llu delta=%llu errors=%llu bad_header=%llu bad_cookie=%llu\n",
-			 s.read_calls, s.read_none, s.read_ref, s.read_alias,
-			 s.read_delta, s.read_errors, s.bad_header, s.bad_cookie);
+			 (u64)atomic64_read(&d->read_calls),
+			 (u64)atomic64_read(&d->read_none),
+			 (u64)atomic64_read(&d->read_ref),
+			 (u64)atomic64_read(&d->read_alias),
+			 (u64)atomic64_read(&d->read_delta),
+			 (u64)atomic64_read(&d->read_errors),
+			 (u64)atomic64_read(&d->bad_header),
+			 (u64)atomic64_read(&d->bad_cookie));
 	return sz;
 }

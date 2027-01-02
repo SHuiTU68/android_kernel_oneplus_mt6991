@@ -123,7 +123,7 @@ static inline u32 kds_zs_class(u32 n)
  */
 struct lz4kds_cpu_scratch {
 	union {
-		u32 ht[KDS_HASH_SIZE];			/* 16 KiB 单页编码哈希表 */
+		u16 ht[KDS_HASH_SIZE];			/* 8 KiB 单页编码哈希表 */
 		u8  win[KDS_DELTA_WINDOW];		/* 8 KiB 差分解码窗口 */
 	} u;
 } ____cacheline_aligned_in_smp;
@@ -200,6 +200,10 @@ struct lz4kds_meta {
 /* 初始化/退出（在 zram 模块 init/exit 中调用，管理全局工作队列） */
 int  lz4kds_init(void);
 void lz4kds_exit(void);
+
+/* 向 crypto API 注册/注销 "lz4kds" 压缩算法 */
+int  lz4kds_codec_register(void);
+void lz4kds_codec_unregister(void);
 
 /* 每个 zram 设备一个 SDDC 实例 */
 struct lz4kds_dev *lz4kds_create(struct zram *zram, u32 nr_slots);

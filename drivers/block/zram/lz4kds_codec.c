@@ -4,16 +4,23 @@
  *
  * 位域与线格式与用户态原型完全一致，解码器做严格边界检查，防止损坏流写穿缓冲区。
  * 所有可能占用大量栈空间的表（哈希表、前驱链、8KiB 差分窗）均由调用者或每 CPU
- * 暂存区提供，内核栈占用保持在 KB 级以下。
+ * 暂存区提供，内核栈占用保持在 KB 级以下。单页编码哈希表使用
+ * 16-bit 页内偏移，每 CPU 暂存区仅占 8KiB。
  */
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/percpu.h>
 #include <linux/errno.h>
+#include <linux/module.h>
+#include <linux/crypto.h>
+#include <crypto/algapi.h>
+#include <crypto/internal/scompress.h>
 
 #include "lz4kds.h"
 
-/* 每 CPU 暂存区：单页编码的 16KiB 哈希表 / 差分解码的 8KiB 窗口复用 */
+static int kds_match_len(const u8 *a, const u8 *b, int maxlen);
+
+/* 每 CPU 暂存区：单页编码的 8KiB 哈希表 / 差分解码的 8KiB 窗口复用 */
 static DEFINE_PER_CPU(struct lz4kds_cpu_scratch, lz4kds_pcpu_scratch);
 
 /* ---------------- 普通单页流 ---------------- */
@@ -33,7 +40,7 @@ static int kds_put_ext(u8 *dst, int op, int cap, u32 v)
 }
 
 static int kds_encode_impl(const u8 *src, int src_len, u8 *dst, int dst_cap,
-			   u32 *ht)
+			   u16 *ht)
 {
 	int op = 0, anchor = 0, pos = 0, limit;
 
@@ -41,28 +48,27 @@ static int kds_encode_impl(const u8 *src, int src_len, u8 *dst, int dst_cap,
 		return -EINVAL;
 
 	dst[op++] = KDS_STREAM_NORMAL;
-	memset(ht, 0xFF, sizeof(u32) * KDS_HASH_SIZE);
+	/* 页内偏移只需 16 bit，哈希表减半到 8 KiB，单页清零开销随之减半 */
+	memset(ht, 0xFF, sizeof(u16) * KDS_HASH_SIZE);
 
 	limit = src_len - KDS_MIN_MATCH;
 	while (pos <= limit) {
 		u32 h = kds_hash4(src + pos, KDS_HASH_LOG);
-		s32 ref = (s32)ht[h];
+		u32 ref = ht[h];
 		int mlen, maxlen, off;
 		u32 lit, lf, mf, tok;
 
-		ht[h] = (u32)pos;
+		ht[h] = (u16)pos;
 
-		if (ref < 0 || pos - ref > KDS_MAX_OFFSET ||
+		if (ref == 0xFFFFU || pos - (int)ref > KDS_MAX_OFFSET ||
 		    kds_read32(src + ref) != kds_read32(src + pos)) {
 			/* 步进跳跃：字面量越长，跳跃越大，减少无效查找 */
 			pos += 1 + ((pos - anchor) >> 6);
 			continue;
 		}
 
-		mlen = 4;
 		maxlen = src_len - pos;
-		while (mlen < maxlen && src[ref + mlen] == src[pos + mlen])
-			mlen++;
+		mlen = kds_match_len(src + ref, src + pos, maxlen);
 
 		off = pos - ref;
 		lit = (u32)(pos - anchor);
@@ -97,7 +103,7 @@ static int kds_encode_impl(const u8 *src, int src_len, u8 *dst, int dst_cap,
 		anchor = pos;
 		/* 在匹配尾部补一个哈希采样，加速连续匹配的命中 */
 		if (pos <= limit)
-			ht[kds_hash4(src + pos - 2, KDS_HASH_LOG)] = (u32)(pos - 2);
+			ht[kds_hash4(src + pos - 2, KDS_HASH_LOG)] = (u16)(pos - 2);
 	}
 
 	{
@@ -272,7 +278,10 @@ int lz4kds_encode_delta(u8 *win, u16 *ht, u16 *prev,
 	if (tgt_len <= 0 || tgt_len > KDS_PAGE_SIZE || dst_cap < 8)
 		return -EINVAL;
 
-	memset(win, 0, KDS_DELTA_WINDOW);
+	/*
+	 * 参考区与目标区都会立即被覆盖；编码器只会读取这两段
+	 * 有效数据，无需清零整个 8 KiB 窗口。
+	 */
 	memcpy(win, ref, (size_t)ref_len);
 	memcpy(win + KDS_DELTA_TARGET_OFF, tgt, (size_t)tgt_len);
 
@@ -395,7 +404,6 @@ int lz4kds_decode_delta(u8 *win, const u8 *ref, int ref_len,
 	if (src_len < 4 || src[0] != KDS_STREAM_DELTA)
 		return -EINVAL;
 
-	memset(win, 0, KDS_DELTA_WINDOW);
 	if (ref_len > 0)
 		memcpy(win, ref, (size_t)ref_len);
 
@@ -454,13 +462,19 @@ int lz4kds_decode_delta(u8 *win, const u8 *ref, int ref_len,
 
 			if (si < 0)
 				return -EINVAL;
-			if (si + (int)mlen <= KDS_DELTA_TARGET_OFF) {
-				/* 整段落在参考流内：直接 memcpy */
-				memcpy(win + KDS_DELTA_TARGET_OFF + op,
-				       win + si, mlen);
+			if (si < KDS_DELTA_TARGET_OFF) {
+				/*
+				 * 参考区匹配必须完整落在参考流内。
+				 * 窗口不再整体清零，这里同时防止损坏流
+				 * 读取未初始化的间隙或窗口尾部。
+				 */
+				if ((u32)si + mlen > (u32)ref_len)
+					return -EINVAL;
+				memcpy(tgt + op, win + si, mlen);
 			} else {
 				u32 i;
 
+				/* 目标区自引用（off <= op）：逐字节展开 */
 				for (i = 0; i < mlen; i++)
 					tgt[op + (int)i] = win[si + (int)i];
 			}
@@ -550,3 +564,138 @@ int lz4kds_wire_parse(const u8 *wire, u32 wire_len, struct kds_wire_hdr *h)
 		return -EINVAL;
 	return 0;
 }
+
+/* ---------------- crypto API 注册 ---------------- */
+
+/*
+ * 把 LZ4KD 单页编解码器注册为内核标准压缩算法 "lz4kds"（同时注册
+ * comp 与 scomp 接口），这样 /proc/crypto 能识别、zram 的 comp_algorithm
+ * 也像其他算法一样可枚举与切换。跨页去重/差分状态由
+ * zram 的 SDDC 层提供。
+ *
+ * 注意：压缩流长度不允许恰好等于 PAGE_SIZE，因为 zram 用流长等于
+ * PAGE_SIZE 表示“原页直存”，crypto 接口保持同样的约定。
+ */
+static int lz4kds_crypto_compress(const u8 *src, unsigned int slen,
+				  u8 *dst, unsigned int *dlen)
+{
+	unsigned int cap;
+	int n;
+
+	if (!slen || slen > KDS_PAGE_SIZE || !src || !dst || !dlen ||
+	    *dlen < 8)
+		return -EINVAL;
+	cap = *dlen;
+	if (cap > KDS_PAGE_SIZE - 1)
+		cap = KDS_PAGE_SIZE - 1;
+	n = lz4kds_encode_page(src, (int)slen, dst, (int)cap);
+	if (n < 0)
+		return n;
+	*dlen = (unsigned int)n;
+	return 0;
+}
+
+static int lz4kds_crypto_decompress(const u8 *src, unsigned int slen,
+				    u8 *dst, unsigned int *dlen)
+{
+	unsigned int cap;
+	int n;
+
+	if (!slen || slen > KDS_PAGE_SIZE || !src || !dst || !dlen)
+		return -EINVAL;
+	if (slen == KDS_PAGE_SIZE) {
+		if (*dlen < KDS_PAGE_SIZE)
+			return -ENOSPC;
+		memcpy(dst, src, KDS_PAGE_SIZE);
+		*dlen = KDS_PAGE_SIZE;
+		return 0;
+	}
+	cap = *dlen > KDS_PAGE_SIZE ? KDS_PAGE_SIZE : *dlen;
+	n = kds_decode_impl(src, (int)slen, dst, (int)cap);
+	if (n < 0)
+		return -EINVAL;
+	*dlen = (unsigned int)n;
+	return 0;
+}
+
+static int lz4kds_comp_compress(struct crypto_tfm *tfm, const u8 *src,
+				unsigned int slen, u8 *dst, unsigned int *dlen)
+{
+	return lz4kds_crypto_compress(src, slen, dst, dlen);
+}
+
+static int lz4kds_comp_decompress(struct crypto_tfm *tfm, const u8 *src,
+				  unsigned int slen, u8 *dst,
+				  unsigned int *dlen)
+{
+	return lz4kds_crypto_decompress(src, slen, dst, dlen);
+}
+
+static void *lz4kds_scomp_alloc_ctx(struct crypto_scomp *tfm)
+{
+	return NULL;
+}
+
+static void lz4kds_scomp_free_ctx(struct crypto_scomp *tfm, void *ctx)
+{
+}
+
+static int lz4kds_scomp_compress(struct crypto_scomp *tfm, const u8 *src,
+				 unsigned int slen, u8 *dst, unsigned int *dlen,
+				 void *ctx)
+{
+	return lz4kds_crypto_compress(src, slen, dst, dlen);
+}
+
+static int lz4kds_scomp_decompress(struct crypto_scomp *tfm, const u8 *src,
+				   unsigned int slen, u8 *dst,
+				   unsigned int *dlen, void *ctx)
+{
+	return lz4kds_crypto_decompress(src, slen, dst, dlen);
+}
+
+static struct crypto_alg lz4kds_alg = {
+	.cra_name		= "lz4kds",
+	.cra_driver_name	= "lz4kds-generic",
+	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
+	.cra_module		= THIS_MODULE,
+	.cra_u			= { .compress = {
+		.coa_compress	= lz4kds_comp_compress,
+		.coa_decompress	= lz4kds_comp_decompress,
+	} },
+};
+
+static struct scomp_alg lz4kds_scomp_alg = {
+	.alloc_ctx		= lz4kds_scomp_alloc_ctx,
+	.free_ctx		= lz4kds_scomp_free_ctx,
+	.compress		= lz4kds_scomp_compress,
+	.decompress		= lz4kds_scomp_decompress,
+	.base			= {
+		.cra_name	= "lz4kds",
+		.cra_driver_name = "lz4kds-scomp",
+		.cra_module	= THIS_MODULE,
+	},
+};
+
+int lz4kds_codec_register(void)
+{
+	int ret;
+
+	ret = crypto_register_alg(&lz4kds_alg);
+	if (ret)
+		return ret;
+	ret = crypto_register_scomp(&lz4kds_scomp_alg);
+	if (ret) {
+		crypto_unregister_alg(&lz4kds_alg);
+		return ret;
+	}
+	return 0;
+}
+
+void lz4kds_codec_unregister(void)
+{
+	crypto_unregister_scomp(&lz4kds_scomp_alg);
+	crypto_unregister_alg(&lz4kds_alg);
+}
+
+MODULE_ALIAS_CRYPTO("lz4kds");
