@@ -64,6 +64,7 @@
 #include <linux/swapops.h>
 #include <linux/balloon_compaction.h>
 #include <linux/sched/sysctl.h>
+#include <linux/vmscan_balance.h>
 
 #include "internal.h"
 #include "swap.h"
@@ -3155,13 +3156,6 @@ static void customize_sc_file_is_tiny(struct scan_control *sc)
 						   sc->reclaim_idx, &file_is_tiny);
 	sc->file_is_tiny = file_is_tiny;
 }
-
-enum scan_balance {
-	SCAN_EQUAL,
-	SCAN_FRACT,
-	SCAN_ANON,
-	SCAN_FILE,
-};
 
 static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 {
