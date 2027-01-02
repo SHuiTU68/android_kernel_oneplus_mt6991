@@ -695,9 +695,19 @@ static void memcg_force_shrink_workfn(struct work_struct *work)
 	bool anon_flag_set = false;
 	bool hook_registered = false;
 	int ret = 0;
+	/*
+	 * With CONFIG_LRU_GEN enabled, reclaim goes through MGLRU's
+	 * evict_folios() and never calls get_scan_count(), so the
+	 * android_vh_tune_scan_type hook above only covers the classic LRU
+	 * path.  Steer reclaim through sc_swappiness instead: 200 forces
+	 * anon-only scanning, 0 forces file-only scanning on both the classic
+	 * and the MGLRU paths.
+	 */
+	int swappiness;
 
 	req = container_of(work, struct crystal_hybridswap_force_shrink_req,
 			   work);
+	swappiness = req->file ? MIN_SWAPPINESS : MAX_SWAPPINESS;
 	atomic64_inc(&chs.stats.force_shrink_worker_runs);
 
 	memcg = mem_cgroup_from_css(req->css);
@@ -726,8 +736,7 @@ static void memcg_force_shrink_workfn(struct work_struct *work)
 		"force_shrink_%s start memcg=%s id=%llu target=%lu batch=%lu mode=%s\n",
 		memcg_force_shrink_type(req->file), req->memcg_name,
 		req->cgroup_id, req->target, req->batch,
-		req->file ? "file_only_no_swap" :
-		(hook_registered ? "anon_hook" : "best_effort"));
+		req->file ? "file_swappiness" : "anon_swappiness");
 
 	if (req->file && memcg_force_shrink_file_low()) {
 		ret = -EBUSY;
@@ -746,8 +755,8 @@ static void memcg_force_shrink_workfn(struct work_struct *work)
 		if (!todo)
 			break;
 
-		reclaimed = try_to_free_mem_cgroup_pages(memcg, todo, GFP_KERNEL,
-						      reclaim_options);
+		reclaimed = try_to_free_mem_cgroup_pages_with_swappiness(
+			memcg, todo, GFP_KERNEL, reclaim_options, &swappiness);
 		chs_log(CHS_LOG_INFO,
 			"force_shrink_%s batch memcg=%s target=%lu batch=%lu reclaimed=%lu total=%lu\n",
 			memcg_force_shrink_type(req->file), req->memcg_name,

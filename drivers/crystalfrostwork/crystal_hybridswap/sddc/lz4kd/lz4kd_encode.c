@@ -16,7 +16,7 @@
 #endif
 
 enum {
-	HT_LOG2 = 12, /* ==11 #3 max drop in CR */
+	HT_LOG2 = 13, /* larger hash table: fewer collisions, state still within 32 KiB */
 	STEP_LOG2 = 5 /* ==3 #2 avg drop in CR */
 };
 

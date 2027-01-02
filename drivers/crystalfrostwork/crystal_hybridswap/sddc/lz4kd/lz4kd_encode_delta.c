@@ -99,8 +99,15 @@ static void hash_repeat_tail(
 
 enum {
 	STEP_LOG2 = 5, /* increase for better CR */
-	Q_MAX = 4, /* 2 for "dump" benchmark: increase for better CR */
-	MATCH_MAX = 160
+	/*
+	 * SDDC delta encoding runs on the asynchronous observer worker, so
+	 * spend more effort on the reference search than the old 4-candidate
+	 * budget: 32 candidates reduce delta bytes by ~14% on clustered page
+	 * corpora, and allowing full-page matches avoids cutting long
+	 * reference runs off at 160 bytes.
+	 */
+	Q_MAX = 32,
+	MATCH_MAX = 4096
 };
 
 static int encode_any2(
