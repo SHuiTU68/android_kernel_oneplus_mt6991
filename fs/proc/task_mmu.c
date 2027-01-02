@@ -475,7 +475,7 @@ static void smaps_account(struct mem_size_stats *mss, struct page *page,
 
 	mss->resident += size;
 	/* Accumulate the size in pages that have been accessed. */
-	if (young || page_is_young(page) || PageReferenced(page))
+	if (young || folio_test_lru_refs(page_folio(page)))
 		mss->referenced += size;
 
 	/*
@@ -1230,8 +1230,7 @@ static int clear_refs_pte_range(pmd_t *pmd, unsigned long addr,
 
 		/* Clear accessed and referenced bits. */
 		pmdp_test_and_clear_young(vma, addr, pmd);
-		test_and_clear_page_young(page);
-		ClearPageReferenced(page);
+		folio_clear_lru_refs(page_folio(page));
 out:
 		spin_unlock(ptl);
 		return 0;
@@ -1259,8 +1258,7 @@ out:
 
 		/* Clear accessed and referenced bits. */
 		ptep_test_and_clear_young(vma, addr, pte);
-		test_and_clear_page_young(page);
-		ClearPageReferenced(page);
+		folio_clear_lru_refs(page_folio(page));
 	}
 	pte_unmap_unlock(pte - 1, ptl);
 	cond_resched();

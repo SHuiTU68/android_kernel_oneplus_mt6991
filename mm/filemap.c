@@ -25,6 +25,7 @@
 #include <linux/syscalls.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
+#include <linux/mm_inline.h>
 #include <linux/file.h>
 #include <linux/uio.h>
 #include <linux/error-injection.h>
