@@ -50,8 +50,10 @@
 #define CHS_MAX_WB_IDLE_MIN_ZRAM_MB		16384
 /*
  * zram-first guard: idle writeback must leave at least this percentage of the
- * zram device capacity resident in memory.  Cold-page writeback is only a
- * relief valve for excess cold pages, never the primary swap store.
+ * pages currently stored in the zram device resident in memory.  Cold-page
+ * writeback is only a relief valve for excess cold pages, never the primary
+ * swap store.  Being relative to the stored pages (not the device capacity)
+ * keeps idle writeback working when the device is only lightly filled.
  */
 #define CHS_DEFAULT_WB_IDLE_KEEP_RATIO	50
 #define CHS_MAX_WB_IDLE_KEEP_RATIO		100

@@ -1496,7 +1496,7 @@ static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
 	unsigned int min_zram_mb;
 	unsigned int max_mb;
 	unsigned int keep_ratio;
-	u64 min_pages, keep_pages;
+	u64 min_pages, keep_pages, budget, spare;
 	bool due;
 
 	if (!crystal_hybridswap_wb_idle_enabled())
@@ -1512,13 +1512,29 @@ static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
 	keep_pages = min_pages;
 	keep_ratio = crystal_hybridswap_wb_idle_keep_ratio();
 	if (keep_ratio) {
-		u64 ratio_pages = div_u64(pressure->total_pages * keep_ratio,
+		/*
+		 * Keep at least keep_ratio% of the pages currently stored in
+		 * zram resident in memory.  Basing the floor on the device
+		 * capacity would block idle writeback entirely whenever the
+		 * device is less than keep_ratio% full (e.g. 2 GiB used on a
+		 * 12 GiB zram), leaving ZMS unused.  Stored includes written
+		 * back pages, so the floor stays stable while cold pages move.
+		 */
+		u64 ratio_pages = div_u64(pressure->stored_pages * keep_ratio,
 					  CHS_MAX_WB_IDLE_KEEP_RATIO);
 
 		if (ratio_pages > keep_pages)
 			keep_pages = ratio_pages;
 	}
-	if (pressure->resident_pages < keep_pages)
+	if (pressure->resident_pages <= keep_pages)
+		return false;
+
+	/* Never let one idle batch push resident below the keep floor. */
+	spare = pressure->resident_pages - keep_pages;
+	budget = (u64)max_mb * CHS_PAGES_PER_MB;
+	if (budget > spare)
+		budget = spare;
+	if (!budget)
 		return false;
 
 	mutex_lock(&chs.state_lock);
@@ -1533,7 +1549,7 @@ static bool crystal_hybridswap_idle_writeback_due(unsigned long now,
 		return false;
 
 	if (pages_to_write)
-		*pages_to_write = (u64)max_mb * CHS_PAGES_PER_MB;
+		*pages_to_write = budget;
 	return true;
 }
 
